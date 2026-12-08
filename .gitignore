@@ -1,0 +1,52 @@
+# --- секреты ---
+.env
+*.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# --- базы и дампы ---
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
+*.bak
+*.bak_*
+*.bak.*
+data/
+
+# --- runtime-файлы сервисов (загрузки и результаты клиентов) ---
+uploads/
+results/
+web_reviews/
+
+# --- промежуточные данные пакетных задач v2 ---
+*.jsonl
+bt_*.json
+bt_out.json
+
+# --- окружение / кэш / логи ---
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+*.log
+*.log.*
+logs/
+
+# --- ОС / IDE ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+~$*

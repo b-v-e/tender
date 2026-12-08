@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Каталог расценок</title>
+<style>
+  :root { --bg:#e7ebf0; --card:#fff; --accent:#3390ec; --text:#000; --dim:#707579; --line:#eef1f5;
+          --green:#31b545; --sel:#eaf3fe; }
+  * { box-sizing:border-box; margin:0; }
+  body { background:var(--bg); color:var(--text); font:14px/1.45 -apple-system,'Segoe UI',Roboto,system-ui,sans-serif; }
+  header { background:#fff; padding:10px 16px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;
+           box-shadow:0 1px 2px rgba(0,0,0,.06); position:sticky; top:0; z-index:3; }
+  header b { font-size:15px; }
+  header .dim { font-size:13px; }
+  header a { margin-left:auto; color:var(--accent); text-decoration:none; font-size:13px; font-weight:500; }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; padding:10px 16px; align-items:center; }
+  select, input[type=search] { border:1px solid #dde3ea; border-radius:8px; padding:7px 9px; font-size:13.5px;
+                               background:#fff; outline:0; }
+  input[type=search] { flex:1; min-width:180px; }
+  .btn { border:0; background:var(--accent); color:#fff; border-radius:8px; padding:8px 12px; font-size:13.5px;
+         cursor:pointer; white-space:nowrap; }
+  .btn.ghost { background:#fff; color:var(--accent); border:1px solid #cfe0f5; }
+  main { display:grid; grid-template-columns:300px 1fr; gap:12px; padding:0 16px 24px; align-items:start; }
+  .tree { background:var(--card); border-radius:10px; box-shadow:0 1px 2px rgba(0,0,0,.08); padding:6px 0;
+          max-height:calc(100vh - 130px); overflow:auto; position:sticky; top:118px; }
+  .grp { font-size:11.5px; text-transform:uppercase; letter-spacing:.04em; color:var(--dim); padding:10px 14px 4px; }
+  .rz, .vd { display:flex; justify-content:space-between; gap:8px; padding:5px 14px; cursor:pointer; font-size:13.5px; }
+  .vd { padding-left:28px; font-size:13px; color:#333; }
+  .rz:hover, .vd:hover { background:#f5f8fc; }
+  .rz.on, .vd.on { background:var(--sel); color:#0b5cad; font-weight:500; }
+  .rz .n, .vd .n { color:var(--dim); font-size:12px; font-weight:400; }
+  .rz.zero, .vd.zero { opacity:.4; }
+  .card { background:var(--card); border-radius:10px; box-shadow:0 1px 2px rgba(0,0,0,.08); overflow:hidden; }
+  .crumbs { padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:10px; align-items:center;
+            flex-wrap:wrap; }
+  .crumbs b { font-size:14.5px; }
+  .crumbs .dim { font-size:12.5px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { padding:7px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; font-size:13px; }
+  th { background:#f7f9fb; font-weight:600; position:sticky; top:0; cursor:pointer; white-space:nowrap; }
+  td.num, th.num { text-align:right; white-space:nowrap; }
+  tr.item { cursor:pointer; }
+  tr.item:hover td { background:#fafcff; }
+  .dim { color:var(--dim); }
+  .tag { display:inline-block; font-size:11px; color:#555; background:#f0f3f7; border-radius:5px; padding:0 5px;
+         margin-right:4px; }
+  .det td { background:#fbfcfe; font-size:12.5px; }
+  .det table th { background:#f3f6f9; font-size:12px; position:static; }
+  .more { text-align:center; padding:12px; }
+  .empty { padding:30px; text-align:center; color:var(--dim); }
+  @media (max-width: 860px) {
+    main { grid-template-columns:1fr; }
+    .tree { position:static; max-height:300px; }
+    .hide-m { display:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <b>📚 Каталог согласованных расценок</b>
+  <span class="dim" id="info"></span>
+  <a href="./">← к чату</a>
+</header>
+<div class="bar">
+  <select id="fYear"><option value="">все годы</option></select>
+  <select id="fObj"><option value="">все объекты</option></select>
+  <select id="fTip"><option value="">все типы</option></select>
+  <input type="search" id="fQ" placeholder="Поиск по наименованию: «стяжка 50», «кабель ВВГнг 3х2,5»…">
+  <button class="btn ghost" id="reset">сбросить</button>
+  <button class="btn" id="exp">⬇ Excel</button>
+</div>
+<main>
+  <nav class="tree" id="tree"><div class="empty">загрузка…</div></nav>
+  <section class="card">
+    <div class="crumbs"><b id="title">Все разделы</b><span class="dim" id="count"></span></div>
+    <div style="overflow-x:auto">
+    <table>
+      <thead><tr>
+        <th data-s="name">Наименование</th><th>Ед.</th>
+        <th class="num" data-s="date">Последняя согласованная</th>
+        <th class="num" data-s="price">Мин. за 12 мес.</th>
+        <th class="hide-m">По годам (последняя)</th>
+        <th class="num" data-s="n">Согласований</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    </div>
+    <div class="more" id="more"></div>
+  </section>
+</main>
+<script>
+const S = {year:'', object:'', tip:'', q:'', razdel:'', vid:'', sort:'n', page:0};
+const fmt = n => (n == null ? '—' : Number(n).toLocaleString('ru', {maximumFractionDigits: 2}));
+const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+let TAX = [];
+const qs = o => Object.entries(o).filter(([k, v]) => v !== '' && v != null).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
+
+try { Object.assign(S, JSON.parse(sessionStorage.getItem('cat_state') || '{}'), {page: 0}); } catch (e) {}
+function save() { try { sessionStorage.setItem('cat_state', JSON.stringify(S)); } catch (e) {} }
+
+async function init() {
+  const [f, st] = await Promise.all([fetch('api/catalog/facets').then(r => r.json()), fetch('api/stats').then(r => r.json())]);
+  TAX = f.taxonomy || [];
+  document.getElementById('info').textContent = st.files ? `${st.files.toLocaleString('ru')} согласованных КП · ${st.items.toLocaleString('ru')} позиций · данные на ${st.updated || '—'}` : '';
+  const fy = document.getElementById('fYear'); f.years.forEach(y => fy.add(new Option(y, y)));
+  const fo = document.getElementById('fObj'); f.objects.forEach(o => fo.add(new Option(`${o.name}`, o.v)));
+  const ft = document.getElementById('fTip'); (f.tipy || []).forEach(t => ft.add(new Option(t, t)));
+  fy.value = S.year; fo.value = S.object; ft.value = S.tip; document.getElementById('fQ').value = S.q;
+  refresh();
+}
+
+function refresh() { save(); loadTree(); loadRows(true); }
+
+async function loadTree() {
+  const t = await fetch('api/catalog/tree?' + qs({year: S.year, object: S.object, tip: S.tip, q: S.q})).then(r => r.json());
+  const tree = t.tree || {};
+  const box = document.getElementById('tree'); box.innerHTML = '';
+  const total = Object.values(tree).reduce((a, x) => a + x.names, 0);
+  const all = document.createElement('div'); all.className = 'rz' + (!S.razdel ? ' on' : '');
+  all.innerHTML = `<span>Все разделы</span><span class="n">${total.toLocaleString('ru')}</span>`;
+  all.onclick = () => { S.razdel = ''; S.vid = ''; refresh(); };
+  box.appendChild(all);
+  let grp = null;
+  const known = new Set();
+  TAX.forEach(rz => {
+    known.add(rz.name);
+    const d = tree[rz.name] || {names: 0, vidy: {}};
+    if (rz.group !== grp) { grp = rz.group; const g = document.createElement('div'); g.className = 'grp'; g.textContent = grp; box.appendChild(g); }
+    const el = document.createElement('div'); el.className = 'rz' + (S.razdel === rz.name && !S.vid ? ' on' : '') + (d.names ? '' : ' zero');
+    el.innerHTML = `<span>${esc(rz.name)}</span><span class="n">${d.names.toLocaleString('ru')}</span>`;
+    el.onclick = () => { S.razdel = rz.name; S.vid = ''; refresh(); };
+    box.appendChild(el);
+    if (S.razdel === rz.name) rz.vidy.forEach(v => {
+      const vv = d.vidy[v] || {names: 0};
+      const e2 = document.createElement('div'); e2.className = 'vd' + (S.vid === v ? ' on' : '') + (vv.names ? '' : ' zero');
+      e2.innerHTML = `<span>${esc(v)}</span><span class="n">${vv.names.toLocaleString('ru')}</span>`;
+      e2.onclick = ev => { ev.stopPropagation(); S.vid = v; refresh(); };
+      box.appendChild(e2);
+    });
+  });
+  const other = Object.keys(tree).filter(k => !known.has(k));
+  if (other.length) {
+    const g = document.createElement('div'); g.className = 'grp'; g.textContent = 'Без раздела'; box.appendChild(g);
+    other.forEach(k => {
+      const el = document.createElement('div'); el.className = 'rz' + (S.razdel === k ? ' on' : '');
+      el.innerHTML = `<span>${esc(k)}</span><span class="n">${tree[k].names.toLocaleString('ru')}</span>`;
+      el.onclick = () => { S.razdel = k; S.vid = ''; refresh(); };
+      box.appendChild(el);
+    });
+  }
+}
+
+async function loadRows(reset) {
+  if (reset) { S.page = 0; document.getElementById('rows').innerHTML = ''; }
+  document.getElementById('title').textContent = S.vid ? `${S.razdel} › ${S.vid}` : (S.razdel || 'Все разделы');
+  const more = document.getElementById('more'); more.innerHTML = '<span class="dim">загрузка…</span>';
+  const p = {year: S.year, object: S.object, tip: S.tip, q: S.q, razdel: S.razdel === '(без раздела)' ? '' : S.razdel,
+             vid: S.vid === '(не определён)' ? '' : S.vid, sort: S.sort, page: S.page, size: 50};
+  const d = await fetch('api/catalog/items?' + qs(p)).then(r => r.json());
+  document.getElementById('count').textContent = `${d.total.toLocaleString('ru')} наименований · мин. за 12 мес. — с ${d.since}`;
+  const tb = document.getElementById('rows');
+  if (!d.rows.length && reset) tb.innerHTML = '<tr><td colspan="6" class="empty">ничего не найдено</td></tr>';
+  d.rows.forEach(r => {
+    const tr = document.createElement('tr'); tr.className = 'item';
+    const yrs = Object.entries(r.years || {}).map(([y, v]) => `<span class="tag">${y}</span>${fmt(v)}`).join(' ');
+    const split = (r.mat || r.rab) ? `<div class="dim">мат. ${fmt(r.mat || 0)} + раб. ${fmt(r.rab || 0)}</div>` : '';
+    tr.innerHTML = `<td>${esc(r.name)}<div class="dim">${r.tip ? '<span class="tag">' + esc(r.tip) + '</span>' : ''}` +
+      `${!S.razdel && r.razdel ? esc(r.razdel) + ' › ' : ''}${!S.vid && r.vid ? esc(r.vid) : ''}</div></td>` +
+      `<td>${esc(r.unit || '')}</td>` +
+      `<td class="num"><b>${fmt(r.price)}</b>${split}<div class="dim">${esc(r.date || '')} · ${esc(r.object || '')}</div></td>` +
+      `<td class="num">${fmt(r.min12)}</td><td class="hide-m">${yrs}</td>` +
+      `<td class="num">${r.n}<div class="dim">${r.objects} об.</div></td>`;
+    tr.onclick = () => toggleDetail(tr, r);
+    tb.appendChild(tr);
+  });
+  const shown = (S.page + 1) * 50;
+  more.innerHTML = '';
+  if (shown < d.total) {
+    const b = document.createElement('button'); b.className = 'btn ghost'; b.textContent = `показать ещё (${(d.total - shown).toLocaleString('ru')})`;
+    b.onclick = () => { S.page++; loadRows(false); }; more.appendChild(b);
+  }
+}
+
+async function toggleDetail(tr, r) {
+  if (tr.nextSibling && tr.nextSibling.classList && tr.nextSibling.classList.contains('det')) { tr.nextSibling.remove(); return; }
+  const det = document.createElement('tr'); det.className = 'det';
+  det.innerHTML = '<td colspan="6" class="dim">загрузка…</td>'; tr.after(det);
+  const d = await fetch('api/catalog/detail?' + qs({key: r.key, unit: r.unit || ''})).then(x => x.json());
+  det.innerHTML = `<td colspan="6"><table><tr><th>Дата</th><th>Объект</th><th>Подрядчик</th><th class="num">Цена</th>` +
+    `<th class="num">Мат.</th><th class="num">Раб.</th><th class="num">Кол-во</th><th>Файл КП</th></tr>` +
+    d.rows.map(x => `<tr><td>${esc(x.date || '')}</td><td>${esc(x.object || '')}</td><td>${esc(x.supplier || '')}</td>` +
+      `<td class="num"><b>${fmt(x.price)}</b></td><td class="num">${fmt(x.price_mat)}</td><td class="num">${fmt(x.price_work)}</td>` +
+      `<td class="num">${fmt(x.qty)}</td><td>${esc(x.fname)} <span class="dim">стр. ${x.row}</span>` +
+      `${x.name !== r.name ? '<div class="dim">' + esc(x.name) + '</div>' : ''}</td></tr>`).join('') + '</table></td>';
+}
+
+document.getElementById('fYear').onchange = e => { S.year = e.target.value; refresh(); };
+document.getElementById('fObj').onchange = e => { S.object = e.target.value; refresh(); };
+document.getElementById('fTip').onchange = e => { S.tip = e.target.value; refresh(); };
+let qt; document.getElementById('fQ').oninput = e => { clearTimeout(qt); qt = setTimeout(() => { S.q = e.target.value.trim(); refresh(); }, 400); };
+document.getElementById('reset').onclick = () => {
+  Object.assign(S, {year: '', object: '', tip: '', q: '', razdel: '', vid: ''});
+  ['fYear', 'fObj', 'fTip'].forEach(id => document.getElementById(id).value = ''); document.getElementById('fQ').value = '';
+  refresh();
+};
+document.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { S.sort = th.dataset.s; loadRows(true); });
+document.getElementById('exp').onclick = () => {
+  location.href = 'api/catalog/export?' + qs({year: S.year, object: S.object, tip: S.tip, q: S.q,
+    razdel: S.razdel === '(без раздела)' ? '' : S.razdel, vid: S.vid === '(не определён)' ? '' : S.vid, sort: S.sort});
+};
+init();
+</script>
+</body>
+</html>

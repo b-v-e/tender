@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Тендер-бот</title>
+<style>
+  :root { --bg:#e7ebf0; --bubble-in:#ffffff; --bubble-out:#effdde; --accent:#3390ec;
+          --text:#000; --dim:#707579; --green:#31b545; --yellow:#e6a817; --red:#d14e4e; --chip:#f0f4f8; }
+  * { box-sizing:border-box; margin:0; }
+  body { background:var(--bg); color:var(--text);
+         font:15px/1.45 -apple-system,'Segoe UI',Roboto,system-ui,sans-serif;
+         display:flex; flex-direction:column; height:100vh; }
+  header { padding:10px 16px; background:#fff; display:flex; align-items:center; gap:12px;
+           box-shadow:0 1px 2px rgba(0,0,0,.06); z-index:2; flex-wrap:wrap; }
+  .ava { width:38px; height:38px; border-radius:50%; background:var(--accent); color:#fff;
+         display:flex; align-items:center; justify-content:center; font-size:19px; flex-shrink:0; }
+  header .t { display:flex; flex-direction:column; min-width:0; }
+  header .t b { font-size:15px; }
+  header .t span { font-size:13px; color:var(--dim); }
+  .links { margin-left:auto; display:flex; gap:14px; }
+  .links a { font-size:13px; color:var(--accent); text-decoration:none; font-weight:500; }
+  .links a:hover { text-decoration:underline; }
+  .warn { background:#fff4e5; color:#8a5300; border-bottom:1px solid #f0d9b5; padding:8px 16px; font-size:13px; }
+  #chat { flex:1; overflow-y:auto; padding:16px 12px; display:flex; flex-direction:column; gap:6px; }
+  .row { display:flex; }
+  .row.user { justify-content:flex-end; }
+  .msg { max-width:min(600px,88%); padding:8px 12px; border-radius:12px; white-space:pre-wrap;
+         box-shadow:0 1px 1px rgba(0,0,0,.08); font-size:14.5px; overflow-wrap:anywhere; }
+  .bot .msg  { background:var(--bubble-in); border-bottom-left-radius:4px; }
+  .user .msg { background:var(--bubble-out); border-bottom-right-radius:4px; }
+  .msg a { color:var(--accent); text-decoration:none; font-weight:500; }
+  .msg .file { display:flex; align-items:center; gap:8px; font-weight:500; }
+  .msg .file .ico { width:34px; height:34px; border-radius:50%; background:var(--accent); color:#fff;
+                    display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+  .stat { display:flex; gap:12px; margin-top:6px; font-size:13.5px; flex-wrap:wrap; }
+  .stat i { font-style:normal; }
+  .g{color:var(--green)} .y{color:var(--yellow)} .r{color:var(--red)} .d{color:var(--dim)}
+  small.d { font-size:12.5px; }
+  .opts { background:#fff; padding:6px 12px 7px; display:flex; gap:14px; flex-wrap:wrap; font-size:12.5px;
+          color:var(--dim); align-items:center; border-top:1px solid #eef1f5; }
+  .opts .hint { margin-left:auto; }
+  .seg { display:inline-flex; background:var(--chip); border-radius:8px; padding:2px; gap:2px; }
+  .seg button { border:0; background:none; padding:3px 9px; border-radius:6px; font-size:12.5px; cursor:pointer;
+                color:var(--dim); }
+  .seg button.on { background:#fff; color:var(--text); box-shadow:0 1px 1px rgba(0,0,0,.1); }
+  footer { padding:8px 12px; background:#fff; display:flex; gap:8px; align-items:center; }
+  .icon-btn { background:none; border:0; color:var(--dim); cursor:pointer; padding:8px; line-height:1;
+              border-radius:50%; }
+  .icon-btn:hover { color:var(--accent); background:#f0f4f8; }
+  input[type=text] { flex:1; border:0; outline:0; font-size:15px; padding:10px 4px; background:transparent; min-width:0; }
+  input[type=file] { display:none; }
+  .drop #chat { outline:2px dashed var(--accent); outline-offset:-6px; border-radius:12px; }
+  .choice { display:block; width:100%; text-align:left; margin-top:6px; padding:8px 12px; background:#f0f4f8;
+            border:1px solid #dde3ea; border-radius:9px; cursor:pointer; font-size:14px; color:var(--text); }
+  .choice:hover { background:#e2ecf7; border-color:var(--accent); }
+  .choice.rec { border-color:var(--accent); background:#eaf3fe; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .chip { padding:6px 11px; background:#f0f4f8; border:1px solid #dde3ea; border-radius:16px; cursor:pointer;
+          font-size:13.5px; color:var(--text); text-align:left; }
+  .chip:hover { background:#e2ecf7; border-color:var(--accent); }
+  .chip.rec { border-color:var(--accent); background:#eaf3fe; font-weight:600; }
+  .chip.on { border-color:var(--accent); background:#eaf3fe; font-weight:600; }
+  .chip.on::before { content:'✓ '; color:var(--accent); }
+  .chip small { color:var(--dim); font-weight:400; }
+  .choice small { color:var(--dim); }
+  .scope { background:#f7f9fb; border:1px solid #e3e8ee; border-radius:10px; padding:10px 12px; margin-top:6px;
+           display:block; }
+  .scope h4 { font-size:13px; color:var(--dim); font-weight:600; margin:10px 0 4px; }
+  .scope h4:first-of-type { margin-top:4px; }
+  .scope .hint { font-size:12.5px; color:var(--dim); line-height:1.35; }
+  .chipbox { display:flex; flex-wrap:wrap; gap:6px; max-height:150px; overflow:auto; padding:1px; white-space:normal; }
+  .dates { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .dates input { width:124px; padding:6px 8px; border:1px solid #dde3ea; border-radius:8px; font-size:14px;
+                 outline:0; background:#fff; }
+  .dates input:focus { border-color:var(--accent); }
+  .go { margin-top:10px; padding:8px 14px; background:var(--accent); color:#fff; border:0; border-radius:8px;
+        font-size:14px; cursor:pointer; }
+  .go:hover { background:#2b7fd4; }
+  .err { color:var(--red); font-size:13px; margin-top:6px; min-height:0; }
+  .refsearch { width:100%; margin-top:6px; padding:7px 10px; border:1px solid #dde3ea; border-radius:9px;
+               font-size:14px; outline:0; }
+  .dots::after { content:'…'; animation:d 1.2s steps(4,end) infinite; }
+  @keyframes d { 0%{content:''} 25%{content:'.'} 50%{content:'..'} 75%{content:'...'} }
+  @media (max-width:520px) { .links { margin-left:0; } .opts .hint { margin-left:0; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="ava">₽</div>
+  <div class="t"><b>Тендер-бот</b><span id="stats">подключение…</span></div>
+  <div class="links"><a href="catalog" target="_blank">каталог расценок</a><a href="spravochnik" target="_blank">справочник</a></div>
+</header>
+<div id="chat"></div>
+<div class="opts">
+  <span>Проверять:</span>
+  <span class="seg" id="segScope"><button data-v="all">всё</button><button data-v="smr">только СМР</button></span>
+  <span class="hint">объекты-источники и точный период дат задаются при загрузке КП</span>
+</div>
+<footer>
+  <button class="icon-btn" title="Проверить КП (xlsx)" onclick="fileEst.click()">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+  </button>
+  <input type="file" id="fileEst" accept=".xlsx,.xlsm">
+  <input type="text" id="q" placeholder="Поиск по согласованным расценкам…">
+</footer>
+<script>
+const chat = document.getElementById('chat');
+const fileEst = document.getElementById('fileEst');
+const fmt = n => (n == null ? '—' : Number(n).toLocaleString('ru', {maximumFractionDigits: 2}));
+function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// ---------- настройки: только «только СМР» (запоминается в браузере)
+const opts = {scope: 'all'};
+try { Object.assign(opts, JSON.parse(localStorage.getItem('tb2_opts') || '{}')); } catch (e) {}
+function bindSeg(id, key) {
+  const seg = document.getElementById(id);
+  const paint = () => seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === opts[key]));
+  seg.onclick = e => { const b = e.target.closest('button'); if (!b) return;
+    opts[key] = b.dataset.v; paint(); try { localStorage.setItem('tb2_opts', JSON.stringify(opts)); } catch (e) {} };
+  paint();
+}
+bindSeg('segScope', 'scope');
+
+// ---------- абсолютные даты ДД.ММ.ГГГГ
+function parseRuDate(s) {
+  s = (s || '').trim();
+  const m = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(s);
+  if (!m) return null;
+  const d = new Date(+m[3], +m[2] - 1, +m[1]);
+  if (d.getFullYear() !== +m[3] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[1]) return null;
+  return d;
+}
+function inDateScope(ru, scope) {
+  const d = parseRuDate(ru), a = parseRuDate(scope.date_from), b = parseRuDate(scope.date_to);
+  return !!(d && a && b && d >= a && d <= b);
+}
+
+// ---------- чат и история
+function add(side, html) {
+  const row = document.createElement('div'); row.className = 'row ' + side;
+  const m = document.createElement('div'); m.className = 'msg'; m.innerHTML = html;
+  row.appendChild(m); chat.appendChild(row); chat.scrollTop = chat.scrollHeight; return m;
+}
+function persist() {
+  try {
+    const msgs = [...chat.querySelectorAll('.row')].map(r => ({side: r.className.replace('row ', ''), html: r.firstChild.innerHTML}))
+      .filter(m => !m.html.includes('class="dots"') && !m.html.includes('choice') && !m.html.includes('refsearch')
+                   && !m.html.includes('class="chips"') && !m.html.includes('class="scope"'));
+    localStorage.setItem('tb2_history', JSON.stringify(msgs.slice(-60)));
+  } catch (e) {}
+}
+setInterval(persist, 3000);
+try {
+  (JSON.parse(localStorage.getItem('tb2_history') || '[]')).forEach(m => {
+    const row = document.createElement('div'); row.className = 'row ' + m.side;
+    const d = document.createElement('div'); d.className = 'msg'; d.innerHTML = m.html;
+    row.appendChild(d); chat.appendChild(row);
+  });
+  if (chat.children.length) {
+    const hr = document.createElement('div');
+    hr.style.cssText = 'text-align:center;color:var(--dim);font-size:12px;padding:6px';
+    hr.textContent = '— предыдущая сессия —'; chat.appendChild(hr);
+  }
+  chat.scrollTop = chat.scrollHeight;
+} catch (e) {}
+function fileBubble(name, ico) { return `<div class="file"><div class="ico">${ico}</div><div>${name}</div></div>`; }
+
+fetch('api/stats').then(r => r.json()).then(s => {
+  document.getElementById('stats').textContent = s.files
+    ? `${s.files.toLocaleString('ru')} согласованных КП · данные на ${s.updated || '—'}` : 'база недоступна';
+  if (s.llm && !s.llm.ok) {
+    const w = document.createElement('div'); w.className = 'warn';
+    w.textContent = '⚠ ИИ-функции отключены: ' + (s.llm.reason || 'сервис недоступен') +
+      '. Точные совпадения работают, спорные позиции и справка — нет.';
+    document.body.insertBefore(w, chat);
+  }
+});
+if (!chat.children.length)
+  add('bot', 'Пришлите входящее КП (xlsx) — верну этот же файл: цены сверены только с СОГЛАСОВАННЫМИ КП ' +
+             'в выбранном вами периоде дат (границы включительно) и по выбранным объектам-источникам; ' +
+             'замечания по работам и материалам — в двух столбцах справа.\n' +
+             'Если это корректировка или следующий этап — предложу сверить с ранее согласованным КП в том же охвате.');
+
+async function postForm(url, data) {
+  const fd = new FormData(); for (const k in data) fd.append(k, data[k]);
+  return (await fetch(url, {method: 'POST', body: fd})).json();
+}
+
+// ---------- загрузка КП: лист → объекты и период → эталон → проверка
+fileEst.onchange = async e => {
+  const f = e.target.files[0]; if (!f) return; e.target.value = '';
+  add('user', fileBubble(esc(f.name), '📄'));
+  const w0 = add('bot', '<span class="dots">Смотрю листы</span>');
+  let info;
+  try { info = await postForm('api/sheets', {file: f}); } catch (err) { w0.innerHTML = '⚠️ ' + esc(err); return; }
+  if (!info.ok) { w0.innerHTML = '⚠️ ' + esc(info.error || 'ошибка'); return; }
+  if (info.sheets.length === 1) { w0.remove(); chooseScope(info, info.sheets[0].name); return; }
+  w0.textContent = 'Какой лист проверить?';
+  info.sheets.forEach(s => {
+    const b = document.createElement('button');
+    b.className = 'choice' + (s.name === info.default ? ' rec' : '');
+    b.textContent = s.name + ' ';
+    const sm = document.createElement('small'); sm.textContent = `(${s.n} поз.${s.name === info.default ? ', предлагаю' : ''})`;
+    b.appendChild(sm);
+    b.onclick = () => { w0.textContent = 'Лист: ' + s.name; chooseScope(info, s.name); };
+    w0.appendChild(b);
+  });
+};
+
+// ---------- объекты и период: объект входящего КП отдельно, объекты-источники — мультивыбор
+async function chooseScope(info, sheet) {
+  let guess = info.object_guess, from = info.object_guess_from;
+  if (sheet !== info.default) {           // выбрали не предложенный лист — переопределяем объект по нему
+    try { const g = await postForm('api/object_guess', {fid: info.fid, sheet}); guess = g.object_guess; from = g.object_guess_from; } catch (e) {}
+  }
+  const objs = (info.objects || []).slice();
+  const title = v => { const o = objs.find(x => x.v === v); return o ? o.name : v; };
+  const w = add('bot', '');
+  const box = document.createElement('div'); box.className = 'scope'; w.appendChild(box);
+
+  const intro = document.createElement('div'); intro.className = 'hint';
+  intro.textContent = guess
+    ? `Предварительно объект (папка) входящего КП определён по ${from || 'файлу'}: «${title(guess)}». Проверьте его и выберите объекты-источники.`
+    : 'Укажите объект входящего КП, объекты-источники согласованных цен и точный период дат.';
+  box.appendChild(intro);
+  const note = document.createElement('div'); note.className = 'hint';
+  note.textContent = 'Названия объектов — как папки в базе; часть из них обозначает группу объектов, ' +
+    'а не отдельный подпроект. Архивные КП в выборе и проверке не участвуют.';
+  box.appendChild(note);
+
+  // объект входящего КП — один, отдельно от источников
+  let incoming = guess || '';
+  const hIn = document.createElement('h4'); hIn.textContent = 'Объект входящего КП (папка в базе)';
+  const inBox = document.createElement('div'); inBox.className = 'chipbox';
+  box.append(hIn, inBox);
+
+  // объекты-источники — мультивыбор
+  const sources = new Set(guess ? [guess] : []);
+  const hSrc = document.createElement('h4'); hSrc.textContent = 'Объекты-источники — папки с согласованными КП (можно несколько)';
+  const srcBox = document.createElement('div'); srcBox.className = 'chipbox';
+  const srcInfo = document.createElement('div'); srcInfo.className = 'hint';
+  box.append(hSrc, srcBox, srcInfo);
+
+  const paintIn = () => inBox.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', (c.dataset.v || '') === incoming));
+  const paintSrc = () => {
+    srcBox.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', sources.has(c.dataset.v)));
+    const names = [...sources].map(title);
+    srcInfo.textContent = names.length ? 'Выбрано: ' + names.join(', ') : 'Ничего не выбрано — выберите хотя бы один объект.';
+  };
+
+  const inChip = (v, label, n) => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.className = 'chip' + (v && v === guess ? ' rec' : ''); b.dataset.v = v;
+    b.innerHTML = v ? `${esc(label)} <small>${n}</small>` : 'не указан';
+    b.onclick = () => { incoming = v; paintIn(); };
+    inBox.appendChild(b);
+  };
+  inChip('', '', 0);
+  objs.forEach(o => inChip(o.v, o.name, o.n));
+
+  objs.forEach(o => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.className = 'chip'; b.dataset.v = o.v;
+    b.innerHTML = `${esc(o.name)} <small>${o.n}</small>`;
+    b.title = `${o.n} согласованных КП в базе`;
+    b.onclick = () => { sources.has(o.v) ? sources.delete(o.v) : sources.add(o.v); paintSrc(); };
+    srcBox.appendChild(b);
+  });
+
+  const hDate = document.createElement('h4'); hDate.textContent = 'Период согласованных КП (ДД.ММ.ГГГГ, обе границы включительно)';
+  const dates = document.createElement('div'); dates.className = 'dates';
+  const df = document.createElement('input');
+  df.id = 'scopeDateFrom'; df.placeholder = 'ДД.ММ.ГГГГ'; df.inputMode = 'numeric'; df.autocomplete = 'off';
+  df.setAttribute('aria-label', 'Дата начала периода');
+  const dash = document.createElement('span'); dash.textContent = '—';
+  const dtInp = document.createElement('input');
+  dtInp.id = 'scopeDateTo'; dtInp.placeholder = 'ДД.ММ.ГГГГ'; dtInp.inputMode = 'numeric'; dtInp.autocomplete = 'off';
+  dtInp.setAttribute('aria-label', 'Дата окончания периода');
+  const quick = document.createElement('div'); quick.className = 'chipbox';
+  quick.setAttribute('role','group'); quick.setAttribute('aria-label','Быстрый выбор периода');
+  const fmtDay = d => [String(d.getDate()).padStart(2,'0'), String(d.getMonth()+1).padStart(2,'0'), d.getFullYear()].join('.');
+  const todayRu = () => new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',year:'numeric'}).format(new Date());
+  const mark = active => Array.from(quick.children).forEach(b => {
+    b.classList.toggle('on',b === active); b.setAttribute('aria-pressed',String(b === active));
+  });
+  const hint = document.createElement('div'); hint.className = 'hint';
+  hint.textContent = 'Кнопки задают период до даты «По» включительно. Обе даты можно изменить вручную.';
+  const addPreset = (label, days) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'chip'; b.textContent = label;
+    quick.appendChild(b);
+    b.onclick = () => {
+      const end = parseRuDate(dtInp.value);
+      if (!end) { err.textContent = 'Сначала укажите корректную дату «По» в формате ДД.ММ.ГГГГ.'; dtInp.focus(); return; }
+      const start = new Date(end);
+      if (days) start.setDate(start.getDate() - days + 1); else start.setMonth(0,1);
+      df.value = fmtDay(start); err.textContent = ''; mark(b);
+    };
+    return b;
+  };
+  addPreset('30 дней',30); addPreset('90 дней',90); addPreset('180 дней',180);
+  const yearPreset = addPreset('365 дней',365); addPreset('С начала года',0);
+  const field = (label, inp) => {const el = document.createElement('label'); el.append(label + ' ', inp); return el;};
+  [df, dtInp].forEach(i => {i.oninput = () => {mark(null); err.textContent = '';};
+    i.onblur = () => {const m = /^(\d{2})(\d{2})(\d{4})$/.exec(i.value.trim()); if(m) i.value = m.slice(1).join('.');};});
+  dtInp.value = todayRu();
+  dates.append(field('С',df), field('По',dtInp));
+  box.append(hDate,quick,dates,hint);
+
+  const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'go';
+  btn.textContent = 'Подобрать эталон и проверить';
+  const err = document.createElement('div'); err.className = 'err';
+  box.append(btn, err);
+
+  yearPreset.click();
+  paintIn(); paintSrc();
+  btn.onclick = () => {
+    err.textContent = '';
+    const a = df.value.trim(), b = dtInp.value.trim();
+    const d1 = parseRuDate(a), d2 = parseRuDate(b);
+    if (!sources.size) { err.textContent = 'Выберите хотя бы один объект-источник.'; return; }
+    if (!a || !b) { err.textContent = 'Укажите обе даты периода в формате ДД.ММ.ГГГГ.'; return; }
+    if (!d1 || !d2) { err.textContent = 'Даты должны быть в формате ДД.ММ.ГГГГ.'; return; }
+    if (d1 > d2) { err.textContent = 'Дата начала позже даты окончания.'; return; }
+    const scope = {date_from: a, date_to: b, objects: [...sources]};
+    w.innerHTML = `Период: <b>${esc(a)} – ${esc(b)}</b> (включительно)<br>` +
+      `Объекты-источники: <b>${esc([...sources].map(title).join(', '))}</b>` +
+      (incoming ? `<br><span class="d">Объект входящего КП: ${esc(title(incoming))}</span>` : '');
+    chooseRef(info.fid, sheet, scope, incoming);
+  };
+}
+
+// ---------- КП-эталон: только внутри выбранного охвата
+async function chooseRef(fid, sheet, scope, incoming) {
+  const w = add('bot', '<span class="dots">Ищу похожие согласованные КП в выбранном охвате</span>');
+  let res;
+  try {
+    res = await postForm('api/refs', {fid, sheet, object: incoming || '',
+      date_from: scope.date_from, date_to: scope.date_to, objects: JSON.stringify(scope.objects)});
+  } catch (e) { res = {refs: []}; }
+  if (res && res.ok === false) { w.innerHTML = '⚠️ ' + esc(res.error || 'ошибка'); return; }
+  const refs = ((res && res.refs) || []).filter(r => inDateScope(r.date, scope));
+  w.innerHTML = refs.length
+    ? 'Похоже на корректировку или следующий этап. Сверить с одним из КП внутри выбранного периода и объектов?'
+    : 'Подходящего КП-эталона в выбранном периоде и объектах нет — проверю по выбранным источникам.';
+  const go = (id, label) => { w.textContent = label; runEstimate(fid, sheet, id, scope, incoming); };
+  refs.forEach(r => {
+    const b = document.createElement('button'); b.className = 'choice rec';
+    b.innerHTML = `${esc(r.fname)}<br><small>${esc(r.object || '')} · ${esc(r.razdel || '')} · согласовано ${esc(r.date || '?')} · совпадает ${Math.round(r.share * 100)}% позиций</small>`;
+    b.onclick = () => go(r.id, 'Эталон: ' + r.fname);
+    w.appendChild(b);
+  });
+  const all = document.createElement('button'); all.className = 'choice' + (refs.length ? '' : ' rec');
+  all.textContent = 'Без эталона — по выбранным объектам и периоду';
+  all.onclick = () => go('', 'Проверка по выбранным объектам и периоду');
+  w.appendChild(all);
+  const inp = document.createElement('input'); inp.className = 'refsearch';
+  inp.placeholder = 'или найти КП-эталон внутри выбранного периода и объектов: объект, раздел, подрядчик…';
+  const box = document.createElement('div'); w.appendChild(inp); w.appendChild(box);
+  let t;
+  inp.oninput = () => { clearTimeout(t); t = setTimeout(async () => {
+    const q = inp.value.trim(); box.innerHTML = ''; if (q.length < 2) return;
+    const url = 'api/files?q=' + encodeURIComponent(q) +
+      '&date_from=' + encodeURIComponent(scope.date_from) +
+      '&date_to=' + encodeURIComponent(scope.date_to) +
+      '&objects=' + encodeURIComponent(JSON.stringify(scope.objects));
+    const r = await (await fetch(url)).json();
+    const list = ((r && r.files) || []).filter(x => inDateScope(x.date, scope)).slice(0, 8);
+    if (!list.length) {
+      const e = document.createElement('div'); e.className = 'hint';
+      e.textContent = (r && r.error) ? r.error : 'В выбранном периоде и объектах ничего не найдено.';
+      box.appendChild(e); return;
+    }
+    list.forEach(x => {
+      const b = document.createElement('button'); b.className = 'choice';
+      b.innerHTML = `${esc(x.fname)}<br><small>${esc(x.object || '')} · ${esc(x.razdel || '')} · ${esc(x.date || '')}</small>`;
+      b.onclick = () => go(x.id, 'Эталон: ' + x.fname);
+      box.appendChild(b);
+    });
+  }, 300); };
+}
+
+async function runEstimate(fid, sheet, refId, scope, incoming) {
+  const w = add('bot', '<span class="dots">Ищу аналоги в согласованных КП</span>');
+  const stages = [[0, 'Разбираю файл'], [5, 'Ищу аналоги в выбранных объектах'], [35, 'ИИ сверяет спорные позиции'],
+                  [80, 'Записываю файл'], [92, 'Готовлю справку']];
+  const poll = setInterval(async () => {
+    try {
+      const {p} = await (await fetch('api/progress?fid=' + fid)).json();
+      if (p > 0) w.innerHTML = `<span class="dots">${stages.filter(s => p >= s[0]).pop()[1]}</span> <b>${p}%</b>`;
+    } catch (e) {}
+  }, 1200);
+  try {
+    const res = await postForm('api/estimate', {fid, sheet, ref_file: refId || '',
+                                                date_from: scope.date_from, date_to: scope.date_to,
+                                                objects: JSON.stringify(scope.objects), object: incoming || '',
+                                                only_smr: opts.scope === 'smr' ? '1' : ''});
+    clearInterval(poll);
+    if (!res.ok) { w.innerHTML = '⚠️ ' + esc(res.error || 'ошибка'); return; }
+    const money = (res.saved || res.under)
+      ? `<div class="stat">${res.saved ? `<i class="g">срезано на <b>${fmt(res.saved)} ₽</b></i>` : ''}` +
+        `${res.under ? `<i class="y">ниже согласованных на ${fmt(res.under)} ₽ (оставлено)</i>` : ''}</div>` : '';
+    const sc = res.scope || {};
+    const dfRu = sc.date_from_ru || scope.date_from, dtRu = sc.date_to_ru || scope.date_to;
+    const objs = (sc.objects && sc.objects.length)
+      ? sc.objects.map(o => (o && o.name) || (o && o.v) || o).join(', ')
+      : scope.objects.join(', ');
+    w.innerHTML =
+      fileBubble(`<a href="${res.download}">${esc(res.filename)}</a>`, '⬇️') +
+      `<div class="stat"><i class="g">● ${res.exact} аналог</i><i class="y">● ${res.close} близко</i><i class="r">● ${res.none} нет</i>` +
+      (res.ref ? `<i class="d">● ${res.ref} по эталону</i>` : '') + `</div>` +
+      `<div class="stat d">Подтверждено по цене: ${res.counts?.confirmed ?? 0} · на проверку: ${res.review_count ?? 0}` +
+      `${res.only_smr ? ' · только СМР' : ''}. Цены и формулы оставлены без изменений.</div>` +
+      `<div class="stat d">Период согласованных КП: <b>${esc(dfRu)} – ${esc(dtRu)}</b> включительно · ` +
+      `объекты-источники: <b>${esc(objs)}</b></div>` +
+      (res.incoming_object ? `<div class="stat d">объект входящего КП: ${esc(res.incoming_object)}</div>` : '') +
+      money;
+    if (res.analysis && res.analysis.summary) {
+      let html = '<b>Справка</b><br>' + esc(res.analysis.summary);
+      if (res.analysis.hints && res.analysis.hints.length)
+        html += '<br><br><b>На что обратить внимание</b><br>' + res.analysis.hints.map(h => '• ' + esc(h)).join('<br>');
+      add('bot', html);
+    }
+  } catch (err) { clearInterval(poll); w.innerHTML = '⚠️ ' + esc(err); }
+}
+
+// ---------- поиск с уточнениями (не связан с охватом проверки КП)
+const searchHistory = [];
+document.getElementById('q').onkeydown = async e => {
+  if (e.key !== 'Enter') return;
+  const q = e.target.value.trim(); if (!q) return; e.target.value = '';
+  add('user', esc(q));
+  const w = add('bot', '<span class="dots">Ищу в согласованных КП</span>');
+  let res;
+  try {
+    res = await (await fetch('api/search', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({q, history: searchHistory.slice(-5)})})).json();
+  } catch (err) { w.innerHTML = '⚠️ ' + esc(err); return; }
+  searchHistory.push(q);
+  if (!res.results || !res.results.length) {
+    w.innerHTML = 'В согласованных КП ничего похожего' + (res.explain ? ' (' + esc(res.explain) + ')' : '') + '.'; return;
+  }
+  const head = res.explain ? `<small class="d">🔎 ${esc(res.explain)}</small><div style="height:6px"></div>` : '';
+  w.innerHTML = head + res.results.map(r => {
+    const split = (r.mat || r.rab) ? ` <small class="d">(мат. ${fmt(r.mat || 0)} + раб. ${fmt(r.rab || 0)})</small>` : '';
+    const spec = [r.mark, r.vendor].filter(Boolean).map(esc).join(' · ');
+    const yrs = Object.entries(r.years || {}).map(([y, p]) => `${y}: ${fmt(p)}`).join(' · ');
+    return `<b>${fmt(r.price)} ₽</b> / ${esc(r.unit || '-')}${split} — ${esc(r.name)}` +
+      (spec ? `<br><small>${spec}</small>` : '') +
+      `<br><small class="d">✓ согласовано ${esc(r.date || '—')} · ${esc(r.object || '')}${r.supplier ? ' · ' + esc(r.supplier) : ''}` +
+      `${r.razdel ? ' · ' + esc(r.razdel) : ''}${r.vid ? ' › ' + esc(r.vid) : ''}</small>` +
+      `<br><small class="d">${r.min12 != null ? 'мин. за 12 мес: ' + fmt(r.min12) + ' · ' : ''}согласований: ${r.n}` +
+      `${yrs ? ' · по годам: ' + yrs : ''} · сходство ${r.score}%</small>`;
+  }).join('<div style="height:9px"></div>');
+};
+
+document.body.addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drop'); });
+document.body.addEventListener('dragleave', () => document.body.classList.remove('drop'));
+document.body.addEventListener('drop', e => {
+  e.preventDefault(); document.body.classList.remove('drop');
+  const f = e.dataTransfer.files[0];
+  if (f) { const dt = new DataTransfer(); dt.items.add(f); fileEst.files = dt.files; fileEst.dispatchEvent(new Event('change')); }
+});
+</script>
+</body>
+</html>
