@@ -367,7 +367,10 @@ async def estimate(request: Request, fid: str = Form(...), sheet: str = Form("")
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=422)
     # The reviewed template is configured by the administrator, never by an upload.
-    interactive = bool(os.environ.get("TENDER_APPROVED_TEMPLATE_SHA256"))
+    # По умолчанию — .xlsx без макросов: «Принять/Отклонить» выпадающим списком прямо в строке КП.
+    # Старый .xlsm с VBA-кнопками — только если явно включён TENDER_XLSM_MACROS=1.
+    interactive = (os.environ.get("TENDER_XLSM_MACROS") == "1"
+                   and bool(os.environ.get("TENDER_APPROVED_TEMPLATE_SHA256")))
     out_name = re.sub(r"\.(xlsx|xlsm)$", "", fname, flags=re.I) + (" - проверено ботом.xlsm" if interactive else " - проверено ботом.xlsx")
     out = os.path.join(RESULTS, f"{fid}_{out_name}")
     t0 = time.time()

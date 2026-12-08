@@ -819,39 +819,46 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                     return False
         return True
 
-    # «M» — предпочтительная колонка для короткой заметки, но только если она
-    # действительно свободна (не объединена и не содержит исходных данных).
-    # Иначе ищем первую безопасную колонку после таблицы.
-    note_main = None
-    note_alts = None
-    if table_last <= 13 and col_free(13):
+    # Колонки бота: M — короткая заметка, затем «Решение» (Принять/Отклонить)
+    # и «Предлагаемая цена» на каждый изменяемый компонент. Без макросов:
+    # выпадающий список + формула в ячейке цены. Если M занята — первая
+    # свободная полоса колонок после таблицы.
+    inline_targets = _decision_targets(price_cols, labels, only_smr) if (_td is not None and not decision_mode) else []
+    width_needed = 1 + (1 + len(inline_targets) if inline_targets else 1)
+
+    def run_free(start):
+        return all(col_free(start + i) for i in range(width_needed))
+    if table_last <= 13 and run_free(13):
         note_main = 13
-        if col_free(14):
-            note_alts = 14
-        else:
-            c = 15
-            while c <= ws.max_column + 2 and not col_free(c):
-                c += 1
-            note_alts = c
-    if note_main is None:
+    else:
         note_main = table_last + 1
-        while note_main < table_last + 40 and not (col_free(note_main) and col_free(note_main + 1)):
+        while note_main < table_last + 40 and not run_free(note_main):
             note_main += 1
-        if not (col_free(note_main) and col_free(note_main + 1)):
+        if not run_free(note_main):
             note_main = ws.max_column + 1
-        note_alts = note_main + 1
+    note_alts = note_main + 1          # «Решение» (или «варианты» в режиме листа решений)
+    offer_cols = {}
+    for i, t in enumerate(inline_targets):
+        offer_cols[_td._normal_component(t["component"])] = note_main + 2 + i
 
     period = f"{_strict.human_date(norm['date_from'])}–{_strict.human_date(norm['date_to'])}"
     obj_names = "; ".join(_strict.display_object(o) for o in norm["objects"])
     wrap = Alignment(wrap_text=True, vertical="top")
     dim = Font(size=9, color="555555")
-    for col, title in ((note_main, f"Строгая проверка: статус и основание ({period}; объекты: {obj_names})"),
-                       (note_alts, "Строгая проверка: варианты в охвате (НЕ применены)")):
+    heads = [(note_main, f"Тендер-бот ({period}; {obj_names})", 46)]
+    if inline_targets:
+        heads.append((note_alts, "Решение:\nПринять / Отклонить", 13))
+        multi_t = len(offer_cols) > 1
+        for comp, col in offer_cols.items():
+            heads.append((col, "Предлагаемая цена" + (f" ({_td.COMPONENT_TITLES[comp]})" if multi_t else ""), 14))
+    else:
+        heads.append((note_alts, "Строгая проверка: варианты в охвате (НЕ применены)", 40))
+    for col, title, width in heads:
         hc = ws.cell(row=hdr_row, column=col)
         hc.value = title
         hc.font = Font(bold=True)
         hc.alignment = wrap
-        ws.column_dimensions[get_column_letter(col)].width = 58 if col == note_main else 76
+        ws.column_dimensions[get_column_letter(col)].width = width
 
     counts = {k: 0 for k in ("confirmed", "differs", "review", "no_analogue", "disputed",
                              "special", "close", "basis_found", "basis_not_found",
@@ -952,15 +959,8 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
             main, alt = _strict.note_lines(pos)
             opts_count = len(pos.get("options") or [])
             if _td is not None:
-                visible = _td.short_note(pos, reference_price=pos.get("reference_price"),
-                                         options_count=opts_count)
-                if pos.get("close"):
-                    offers = [o for t in _decision_targets(price_cols, labels, only_smr) for o in _td.build_suggestions([pos], component=t["component"], only_smr=only_smr)]
-                    if offers:
-                        o = offers[0]; price_txt = f'{o["price"]:,.2f}'.replace(",", " ").replace(".", ",")
-                        visible = f'Близкий аналог: {o["object"]} · {o["fname"]} · {o["component"]}: {price_txt} ₽/{o["unit"]}'
-                        if len(offers)>1: visible += f" · ещё {len(offers)-1} в примечании"
-                    else: visible = "Близкий аналог: сопоставимая цена не найдена"
+                # окончательный короткий текст — после построения предложений (ниже)
+                visible = _td.compact_note(pos)
                 comment_text = _td.detail_text(pos, main, alt)
             else:                                  # совместимость: без модуля решений
                 visible = (f"Статус: {pos['state']}"
@@ -970,11 +970,12 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
             c1.value = visible
             c1.font = dim
             c1.alignment = wrap
-            c2 = ws.cell(row=it["row"], column=note_alts)
-            c2.value = (f"Вариантов: {opts_count} — подробности в примечании" if opts_count
-                        else "Вариантов нет")
-            c2.font = dim
-            c2.alignment = wrap
+            if not inline_targets:
+                c2 = ws.cell(row=it["row"], column=note_alts)
+                c2.value = (f"Вариантов: {opts_count} — подробности в примечании" if opts_count
+                            else "Вариантов нет")
+                c2.font = dim
+                c2.alignment = wrap
             c1.fill = GREEN if state == _strict.STATE_CONFIRMED else (
                 GREY if state == _strict.STATE_NONE else YELLOW)
             if comment_text:
@@ -1008,6 +1009,48 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
     close_suggestions = []
     if _td is not None:
         close_suggestions = _td.build_suggestions(positions, only_smr=only_smr)
+        if inline_targets:
+            inline_rows = []
+            dec_con = None
+            try:
+                dec_con = _strict.open_ro(db_path)
+                lookup = _make_decision_source_lookup(dec_con, norm)
+                inline_rows, _unsup = _td.build_decisions(
+                    positions, sheet_name=sheet, ws=ws, targets=inline_targets,
+                    only_smr=only_smr, source_lookup=lookup)
+            except Exception as e:
+                print(f"[strict] предложения не построены: {type(e).__name__}: {e}", flush=True)
+            finally:
+                if dec_con is not None:
+                    try:
+                        dec_con.close()
+                    except Exception:
+                        pass
+            offers = _td.pick_inline_offers(inline_rows)
+            hint_by_row = {}
+            for h in close_suggestions:
+                hint_by_row.setdefault(h.get("row"), h)
+            for p in positions:
+                r = (p.get("item") or {}).get("row")
+                if r is None:
+                    continue
+                c1 = ws.cell(row=r, column=note_main)
+                c1.value = _td.compact_note(p, offers.get(r), None if r in offers else hint_by_row.get(r))
+            rows_all = [it["row"] for it in items]
+            counts["inline_decisions"] = _td.apply_inline_decisions(
+                ws, offers, decision_col=note_alts, price_cols=offer_cols,
+                first_row=min(rows_all), last_row=max(rows_all))
+            if counts["inline_decisions"]:
+                try:
+                    from openpyxl.workbook.properties import CalcProperties
+                    wb.calculation = wb.calculation or CalcProperties()
+                    wb.calculation.fullCalcOnLoad = True
+                except Exception:
+                    pass
+                _td.set_comment(ws.cell(row=hdr_row, column=note_alts),
+                                "Выберите в строке «Принять» — в ячейку цены КП встанет предлагаемая цена "
+                                "(синяя, справа). «Отклонить» или пусто — останется цена КП. "
+                                "Макросы не нужны: в ячейке цены формула ЕСЛИ.")
         if decision_mode:
             targets = _decision_targets(price_cols, labels, only_smr)
             dec_con = None

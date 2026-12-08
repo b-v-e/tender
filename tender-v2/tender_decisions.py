@@ -699,3 +699,169 @@ def set_comment(cell, text, author="Тендер-бот"):
     comment.height = 260
     cell.comment = comment
     return True
+
+
+# ------------------------------------------------------------------ решения прямо в строке КП (без макросов)
+#
+# Вместо VBA-кнопок: в строке позиции выпадающий список «Принять/Отклонить»
+# (проверка данных Excel) и колонка с предлагаемой ценой. Ячейка цены КП
+# получает формулу =ЕСЛИ(решение="Принять"; предлагаемая; исходное значение).
+# Пока решение не выбрано или выбрано «Отклонить», в ячейке остаётся прежняя цена.
+
+DECISION_ACCEPT = "Принять"
+DECISION_REJECT = "Отклонить"
+SHORT_COMPONENT = {COMP_TOTAL: "", COMP_MAT: "мат.", COMP_WORK: "раб."}
+
+
+def _cut(value, limit):
+    s = re.sub(r"\s+", " ", str(value or "")).strip()
+    return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
+
+
+def _price_ru(value):
+    try:
+        s = f"{float(value):,.2f}".replace(",", " ").replace(".", ",")
+    except (TypeError, ValueError):
+        return "—"
+    return s[:-3] if s.endswith(",00") else s
+
+
+def _component_key(title):
+    for k, v in COMPONENT_TITLES.items():
+        if v == title:
+            return k
+    return _normal_component(title) or COMP_TOTAL
+
+
+def pick_inline_offers(decision_rows):
+    """Строки build_decisions → {номер строки КП: {"targets": {coord: rec}, "extra": n}}.
+
+    На каждую целевую ячейку берётся ПЕРВЫЙ вариант (порядок матчера — самый
+    свежий источник); остальные варианты остаются в примечании и считаются в extra.
+    """
+    from openpyxl.utils.cell import coordinate_from_string
+    out = {}
+    for rec in decision_rows or []:
+        coord = str(rec.get("target_cell") or "")
+        try:
+            letters, row = coordinate_from_string(coord)
+        except Exception:
+            continue
+        slot = out.setdefault(row, {"targets": {}, "extra": 0})
+        if coord in slot["targets"]:
+            slot["extra"] += 1
+        else:
+            slot["targets"][coord] = rec
+    return out
+
+
+def compact_note(pos, offer=None, suggestion=None):
+    """Короткая строка для столбца M (одна строка, без «подробностей»).
+
+    Для позиции с предложением: «<статус>: <объект> · КП «<файл>» · <цена> ₽/<ед.>».
+    """
+    state = str(pos.get("state") or "Требует решения")
+    if state == "Подтверждена":
+        return "✓ Подтверждена"
+    prefix = "Близкий аналог" if pos.get("close") else (
+        "Цена отличается" if state == "Цена отличается" else state)
+    recs = list((offer or {}).get("targets", {}).values())
+    if not recs and suggestion:
+        recs = [suggestion]
+    if recs:
+        first = recs[0]
+        prices = []
+        for rec in recs:
+            short = SHORT_COMPONENT.get(_component_key(rec.get("component")), "")
+            prices.append((short + " " if short else "") + _price_ru(rec.get("price")))
+        unit = str(first.get("unit") or "ед.").lstrip("'")
+        text = (f"{prefix}: {_cut(display_object(str(first.get('object') or '').lstrip(chr(39))), 32)}"
+                f" · КП «{_cut(str(first.get('fname') or '').lstrip(chr(39)), 40)}»"
+                f" · {' + '.join(prices)} ₽/{unit}")
+        extra = (offer or {}).get("extra", 0)
+        if extra:
+            text += f" (ещё {extra} в примечании)"
+        if not offer:
+            text += " — только справочно"
+        return text
+    if pos.get("no_analogue") or state.startswith("Нет аналога"):
+        return "Нет аналога в охвате"
+    if pos.get("reference_price") is not None:
+        return f"{prefix} · в охвате {_price_ru(pos.get('reference_price'))} ₽ · см. примечание"
+    return f"{prefix} · см. примечание"
+
+
+def _original_expr(original):
+    """K-код исходного значения → выражение для формулы ЕСЛИ."""
+    if not original or original == "E:":
+        return "0"
+    if original.startswith("N:"):
+        return original[2:] or "0"
+    if original.startswith("F:="):
+        return "(" + original[3:] + ")"
+    return None
+
+
+def apply_inline_decisions(ws, offers, *, decision_col, price_cols, first_row, last_row):
+    """Записать в лист КП выпадающие списки и формулы цен.
+
+    :param offers: результат pick_inline_offers().
+    :param price_cols: {ключ компонента: номер колонки «предлагаемая цена»}.
+    :return: число строк с решением.
+    """
+    from openpyxl.formatting.rule import FormulaRule
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import column_index_from_string, get_column_letter
+    from openpyxl.utils.cell import coordinate_from_string
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    dcol = get_column_letter(decision_col)
+    dv = DataValidation(type="list", formula1=f'"{DECISION_ACCEPT},{DECISION_REJECT}"',
+                        allow_blank=True, showErrorMessage=True,
+                        errorTitle="Решение", error="Выберите «Принять» или «Отклонить».",
+                        promptTitle="Решение по цене",
+                        prompt="Принять — в ячейку цены встанет предлагаемая цена. "
+                               "Отклонить или пусто — останется цена КП.",
+                        showInputMessage=True)
+    ask_fill = PatternFill("solid", fgColor="FFF2CC")
+    made = 0
+    touched_cols = set()
+    for row, slot in sorted(offers.items()):
+        written = False
+        for coord, rec in slot["targets"].items():
+            comp = _component_key(rec.get("component"))
+            pcol = price_cols.get(comp) or next(iter(price_cols.values()), None)
+            if pcol is None:
+                continue
+            orig = _original_expr(rec.get("original"))
+            if orig is None:
+                continue
+            letters, _ = coordinate_from_string(coord)
+            target = ws[coord]
+            pc = ws.cell(row=row, column=pcol, value=rec.get("price"))
+            pc.number_format = "#,##0.00"
+            pc.font = Font(bold=True, color="1F6FEB")
+            pc.alignment = Alignment(vertical="top")
+            target.value = (f'=IF(${dcol}{row}="{DECISION_ACCEPT}",'
+                            f'${get_column_letter(pcol)}{row},{orig})')
+            touched_cols.add(column_index_from_string(letters))
+            written = True
+        if written:
+            dc = ws.cell(row=row, column=decision_col)
+            dc.fill = ask_fill
+            dc.alignment = Alignment(horizontal="center", vertical="top")
+            dc.font = Font(bold=True)
+            dv.add(dc.coordinate)
+            made += 1
+    if not made:
+        return 0
+    ws.add_data_validation(dv)
+    green = PatternFill("solid", fgColor="C6EFCE")
+    grey = PatternFill("solid", fgColor="E7E6E6")
+    rng = " ".join(f"{get_column_letter(c)}{first_row}:{get_column_letter(c)}{last_row}"
+                   for c in sorted(touched_cols | {decision_col} | set(price_cols.values())))
+    ws.conditional_formatting.add(rng, FormulaRule(
+        formula=[f'${dcol}{first_row}="{DECISION_ACCEPT}"'], fill=green, stopIfTrue=True))
+    ws.conditional_formatting.add(rng, FormulaRule(
+        formula=[f'${dcol}{first_row}="{DECISION_REJECT}"'], fill=grey, stopIfTrue=True))
+    return made
