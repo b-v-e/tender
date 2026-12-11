@@ -410,7 +410,7 @@ async function runEstimate(fid, sheet, refId, scope, incoming) {
       `<div class="stat"><i class="g">● ${res.exact} аналог</i><i class="y">● ${res.close} близко</i><i class="r">● ${res.none} нет</i>` +
       (res.ref ? `<i class="d">● ${res.ref} по эталону</i>` : '') + `</div>` +
       `<div class="stat d">Подтверждено по цене: ${res.counts?.confirmed ?? 0} · на проверку: ${res.review_count ?? 0}` +
-      `${res.only_smr ? ' · только СМР' : ''}. Цены и формулы оставлены без изменений.</div>` +
+      `${res.only_smr ? ' · только СМР' : ''}. Цена подрядчика — верхний предел. Если аналог дороже, в Excel будет только примечание; принять можно только снижение.</div>` +
       `<div class="stat d">Период согласованных КП: <b>${esc(dfRu)} – ${esc(dtRu)}</b> включительно · ` +
       `объекты-источники: <b>${esc(objs)}</b></div>` +
       (res.incoming_object ? `<div class="stat d">объект входящего КП: ${esc(res.incoming_object)}</div>` : '') +
