@@ -2,7 +2,6 @@
 """Гарантийный бот: веб-чат простановки расценок по утверждённому прайсу.
 Запуск:  uvicorn warranty_app:app --host 0.0.0.0 --port 8301
 """
-import base64
 import os
 import re
 import sqlite3
@@ -14,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from webutil import UploadError, basic_ok, save_upload
 from warranty import apply_price, find_price, list_sheets, price_list, suggest
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -30,14 +30,7 @@ PASS = os.environ.get("WARRANTY_PASS", "")
 class BasicAuth(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if PASS:
-            hdr = request.headers.get("authorization", "")
-            ok = False
-            if hdr.startswith("Basic "):
-                try:
-                    ok = base64.b64decode(hdr[6:]).decode().split(":", 1)[1] == PASS
-                except Exception:
-                    ok = False
-            if not ok:
+            if not basic_ok(request.headers.get("authorization", ""), PASS):
                 return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="warranty"'})
         return await call_next(request)
 
@@ -84,9 +77,10 @@ def progress(fid: str):
 async def sheets(request: Request, file: UploadFile = File(...)):
     log_event("upload", request, file=file.filename)
     fid = uuid.uuid4().hex[:10]
-    src = os.path.join(UPLOADS, f"{fid}_{file.filename}")
-    with open(src, "wb") as f:
-        f.write(await file.read())
+    try:
+        src, _ = await save_upload(file, UPLOADS, fid)
+    except UploadError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=422)
     try:
         cands, best = list_sheets(src)
     except Exception as e:
@@ -101,6 +95,8 @@ async def sheets(request: Request, file: UploadFile = File(...)):
 async def estimate(request: Request, file: UploadFile = File(None),
                    fid: str = Form(""), sheet: str = Form("")):
     if fid:
+        if not re.fullmatch(r"[0-9a-f]{10}", fid):
+            return JSONResponse({"ok": False, "error": "Некорректный идентификатор файла."}, status_code=422)
         matches = [fn for fn in os.listdir(UPLOADS) if fn.startswith(fid + "_")]
         if not matches:
             return JSONResponse({"ok": False, "error": "Файл не найден, загрузите заново."}, status_code=404)
@@ -110,10 +106,10 @@ async def estimate(request: Request, file: UploadFile = File(None),
         if file is None:
             return JSONResponse({"ok": False, "error": "Нет файла."}, status_code=422)
         fid = uuid.uuid4().hex[:10]
-        fname = file.filename
-        src = os.path.join(UPLOADS, f"{fid}_{fname}")
-        with open(src, "wb") as f:
-            f.write(await file.read())
+        try:
+            src, fname = await save_upload(file, UPLOADS, fid)
+        except UploadError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=422)
     out_name = re.sub(r"\.(xlsx|xlsm)$", "", fname, flags=re.I) + " - расценено по прайсу.xlsx"
     out = os.path.join(RESULTS, f"{fid}_{out_name}")
     t0 = time.time()

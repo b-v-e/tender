@@ -6,7 +6,6 @@
 Запуск:  uvicorn app2:app --host 0.0.0.0 --port 8302
 """
 import asyncio
-import base64
 import datetime as dt
 import html as H
 import inspect
@@ -27,6 +26,7 @@ from starlette.responses import Response
 import process2
 from etl import map_object, norm_key
 from matcher2 import Matcher2, features, fts_queries, similarity
+from webutil import UploadError, basic_ok, save_upload
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("TENDER_DB") or next(
@@ -48,14 +48,7 @@ class BasicAuth(BaseHTTPMiddleware):
         is_stats = request.url.path.startswith("/stats") or request.url.path.startswith("/api/usage")
         need = (STATS_PASS or TENDER_PASS) if is_stats else TENDER_PASS
         if need:
-            hdr = request.headers.get("authorization", "")
-            ok = False
-            if hdr.startswith("Basic "):
-                try:
-                    ok = base64.b64decode(hdr[6:]).decode().split(":", 1)[1] == need
-                except Exception:
-                    ok = False
-            if not ok:
+            if not basic_ok(request.headers.get("authorization", ""), need):
                 realm = "tender-stats" if is_stats else "tender"
                 return Response(status_code=401, headers={"WWW-Authenticate": f'Basic realm="{realm}"'})
         return await call_next(request)
@@ -248,6 +241,8 @@ def progress(fid: str):
 # ------------------------------------------------------------------ проверка КП
 
 def saved_upload(fid):
+    if not re.fullmatch(r"[0-9a-f]{10}", fid or ""):
+        return None, None
     m = [fn for fn in os.listdir(UPLOADS) if fn.startswith(fid + "_")]
     return (os.path.join(UPLOADS, m[0]), m[0][len(fid) + 1:]) if m else (None, None)
 
@@ -256,9 +251,10 @@ def saved_upload(fid):
 async def sheets(request: Request, file: UploadFile = File(...)):
     log_event("upload", request, file=file.filename)
     fid = uuid.uuid4().hex[:10]
-    src = os.path.join(UPLOADS, f"{fid}_{os.path.basename(file.filename)}")
-    with open(src, "wb") as f:
-        f.write(await file.read())
+    try:
+        src, _ = await save_upload(file, UPLOADS, fid)
+    except UploadError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=422)
     try:
         cands, best = await asyncio.to_thread(process2.list_sheets, src)
     except Exception as e:
