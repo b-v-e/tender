@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly backup of tender bot databases
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tender-backup
+Nice=10
+IOSchedulingClass=idle

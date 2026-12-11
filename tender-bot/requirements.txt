@@ -1,5 +1,0 @@
-fastapi
-uvicorn[standard]
-openpyxl
-rapidfuzz
-python-multipart

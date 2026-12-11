@@ -9,63 +9,74 @@
 
 | Папка | Сервис | Что это |
 |---|---|---|
-| `tender-bot/` | `tender-bot.service`, порт **8300** | Тендер-бот v1: веб-чат расценки КП по базе исторических КП (`tender.db`). Подробности — в [tender-bot/README.md](tender-bot/README.md) |
-| `tender-v2/` | `tender-bot-v2.service`, порт **8302** | Тендер-бот v2 (бета): только согласованный каталог (`tender2.db`), разделы и виды работ, строгая политика, каталог расценок, режим проверки (.xlsm) |
+| `tender-v2/` | `tender-bot-v2.service`, порт **8302** | Тендер-бот v2: только согласованный каталог (`tender2.db`), разделы и виды работ, строгая политика, каталог расценок; цена подрядчика — верхний предел |
 | `warranty-bot/` | `warranty-bot.service`, порт **8301** | Гарантийный бот: расценка смет по фиксированному прайсу (`price_list.json`) |
-| `deploy/` | — | systemd-юниты в том виде, в каком они стоят на сервере, и `requirements.lock.txt` (pip freeze) |
+| `common/` | — | Общий код обоих сервисов (`etl.py` — разбор xlsx и нормализация, `webutil.py` — загрузка файлов и HTTP Basic). При деплое копируется в каталог каждого сервиса |
+| `deploy/` | — | systemd-юниты, скрипты деплоя и ночного бэкапа, `requirements.lock.txt` |
+
+Тендер-бот v1 (`tender-bot`, порт 8300) удалён 11.12.2026: живого трафика не было с 09.10. Его код есть в истории git,
+база `tender.db` и статистика — в архиве `/opt/backups/v1-archive-20261211/` на сервере.
 
 ## Стек
 
-- Python 3.12, FastAPI + uvicorn (uvloop, httptools), Starlette;
+- Python 3.12, FastAPI + uvicorn, Starlette;
 - openpyxl для чтения и записи xlsx/xlsm, RapidFuzz для нечёткого поиска;
-- SQLite с FTS5 для базы исторических и согласованных расценок и статистики использования (`usage.db`);
+- SQLite с FTS5 для каталога согласованных расценок и статистики использования (`usage.db`);
 - DeepSeek API как необязательный LLM-арбитр матчинга. В LLM уходят только наименования, без цен;
-- фронтенд — статические одностраничные HTML (`index.html`, `index2.html`, `catalog.html`, `warranty.html`);
+- фронтенд — статические одностраничные HTML (`index2.html`, `catalog.html`, `warranty.html`);
 - аутентификация — HTTP Basic, пароль задаётся в переменной окружения.
 
-## Развёртывание на сервере
+## Сервер
 
-Сервер `5.23.54.74` (hostname `tenderbot`), Ubuntu 24.04.
+`5.23.54.74` (hostname `tenderbot`), Ubuntu 24.04, 1 ГБ RAM.
 
-| Сервис | Каталог | Запуск | Порт |
+| Сервис | Каталог | Порт | Секреты |
 |---|---|---|---|
-| `tender-bot.service` | `/opt/tender-bot` | `/opt/tender-bot/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8300` | 8300 |
-| `tender-bot-v2.service` | `/opt/tender-v2` | `/opt/tender-bot/venv/bin/uvicorn app2:app --host 0.0.0.0 --port 8302` | 8302 |
-| `warranty-bot.service` | `/opt/warranty-bot` | `/opt/tender-bot/venv/bin/uvicorn warranty_app:app --host 0.0.0.0 --port 8301` | 8301 |
+| `tender-bot-v2.service` | `/opt/tender-v2` | 8302 | `/etc/tender/tender-v2.env` |
+| `warranty-bot.service` | `/opt/warranty-bot` | 8301 | `/etc/tender/warranty.env` |
 
-- Все три сервиса работают на **одном venv** `/opt/tender-bot/venv`.
-- Юниты лежат в `/etc/systemd/system/*.service`, их копии — в `deploy/systemd/`. Они работают от root с `Restart=always`.
-- Управление: `systemctl restart tender-bot` / `tender-bot-v2` / `warranty-bot`, логи — `journalctl -u tender-bot -f`.
-- **nginx на этом сервере не установлен.** Сайт `https://bi.trestb.ru/tender/` проксируется на порты 8300/8302 (и 8301) с другого хоста, где живёт `bi.trestb.ru`. Конфиг того прокси в репозиторий не входит.
-- cron, docker и pm2 для ботов не используются.
+- Оба сервиса работают от пользователя `tender` (не root) на общем venv `/opt/venv`, с ограничениями systemd
+  (`ProtectSystem=strict`, писать можно только в свой каталог). У v2 лимит памяти 850 МБ.
+- Порты 8301/8302 открыты в ufw только для прокси `bi.trestb.ru` (201.51.3.234), который и публикует `https://bi.trestb.ru/tender/`.
+  Конфиг прокси в репозиторий не входит.
+- Логи: `journalctl -u tender-bot-v2 -f`.
+- Загрузки: только `.xlsx`/`.xlsm`, не больше `MAX_UPLOAD_MB` (по умолчанию 50 МБ); имя файла очищается от путей.
 
 ### Данные на сервере (в git не хранятся)
 
 | Путь | Что это |
 |---|---|
-| `/opt/tender-bot/tender.db` (~700 МБ) | база исторических КП v1 (собирается `etl.py` локально и заливается на сервер) |
-| `/opt/tender-v2/tender2.db` (~690 МБ) | база согласованного каталога v2 (`etl2.py` / `build2.py`) |
+| `/opt/tender-v2/tender2.db` (~660 МБ) | каталог согласованных расценок v2 (`etl2.py` / `build2.py`) |
 | `/opt/*/usage.db` | статистика использования |
-| `/opt/*/uploads/`, `/opt/*/results/`, `/opt/tender-v2/web_reviews/` | загруженные пользователями КП и результаты расценки |
+| `/opt/*/uploads/`, `/opt/*/results/`, `/opt/tender-v2/web_reviews/` | загруженные КП и результаты расценки |
+| `/opt/backups/daily/` | ночные бэкапы баз |
 
-### Где секреты
+### Бэкапы
 
-Значений в репозитории нет, имена переменных перечислены в [.env.example](.env.example).
+`tender-backup.timer` каждую ночь в 03:30 снимает консистентные копии (SQLite online backup) `tender2.db` и всех `usage.db`
+в `/opt/backups/daily/`, сжимает и проверяет gzip. Хранятся 3 последние копии `tender2.db` и 14 копий `usage.db`.
+Ручной запуск: `systemctl start tender-backup`. Восстановление: остановить сервис, `gunzip -c копия.db.gz > /opt/tender-v2/tender2.db`,
+`chown tender:tender`, запустить сервис.
 
-- `/opt/tender-bot/.env` содержит `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `DEEPSEEK_URL`, `TENDER_PASS` и `STATS_PASS`. Его используют `tender-bot` и `tender-v2` (через `EnvironmentFile`), а также `tender-v2/llm2.py`, который читает файл напрямую.
-- `/opt/tender-bot/.env.bak.20260714_newkey` — старая копия того же файла.
-- `/opt/warranty-bot/.env` содержит `DEEPSEEK_API_KEY`, `DEEPSEEK_URL` и `WARRANTY_PASS`.
+## Деплой
+
+На сервере лежит клон репозитория `/opt/tender-src`. Деплой одной командой:
+
+```bash
+ssh root@5.23.54.74 /opt/tender-src/deploy/scripts/deploy.sh            # origin/main
+ssh root@5.23.54.74 /opt/tender-src/deploy/scripts/deploy.sh <ветка|коммит>
+```
+
+Скрипт подтягивает код, копирует `tender-v2/`, `warranty-bot/` и `common/` в `/opt/...` (базы, загрузки и результаты не трогает),
+ставит зависимости из `requirements.lock.txt`, обновляет юниты, перезапускает сервисы и проверяет, что они отвечают.
+Ручной `scp` больше не нужен: всё, что на сервере, должно быть в git.
 
 ## Локальный запуск
 
 ```bash
 python -m venv venv
 venv/bin/pip install -r deploy/requirements.lock.txt   # Windows: venv\Scripts\pip
-
-cp .env.example .env   # заполнить значения, затем экспортировать переменные в окружение
-
-# v1: нужна tender.db рядом с кодом (или TENDER_DB=путь)
-cd tender-bot && ../venv/bin/uvicorn app:app --port 8300
+cp common/*.py tender-v2/ && cp common/*.py warranty-bot/   # копии в .gitignore
 
 # v2: нужна tender2.db (в tender-v2/ или tender-v2/data/, либо TENDER_DB=путь)
 cd tender-v2 && ../venv/bin/uvicorn app2:app --port 8302
@@ -75,20 +86,3 @@ cd warranty-bot && ../venv/bin/uvicorn warranty_app:app --port 8301
 ```
 
 Без `DEEPSEEK_API_KEY` боты работают на чисто алгоритмическом матчинге. Без `*_PASS` доступ открыт без пароля.
-
-## Деплой изменений
-
-Автодеплоя нет. Изменённые файлы нужно скопировать в соответствующий каталог `/opt/...` и перезапустить сервис:
-
-```bash
-scp tender-v2/app2.py root@5.23.54.74:/opt/tender-v2/
-ssh root@5.23.54.74 systemctl restart tender-bot-v2
-```
-
-## Что не вошло в репозиторий при импорте
-
-- `.env`-файлы, базы `*.db` (в том числе `tender.db` и `tender2.db` по ~700 МБ) и venv;
-- `uploads/`, `results/` и `web_reviews/` — файлы клиентов;
-- логи, резервные копии `*.bak*` и промежуточные данные v2: `class_tasks*.jsonl`, результаты бэктестов `bt_*.json`.
-
-Всё это осталось на сервере.

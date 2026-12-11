@@ -8,7 +8,10 @@ import urllib.request
 
 
 def _load_env():
-    for p in ("/opt/tender-bot/.env", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")):
+    for p in (os.environ.get("TENDER_ENV_FILE", ""), "/etc/tender/tender-v2.env",
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")):
+        if not p:
+            continue
         if os.path.exists(p):
             for line in open(p, encoding="utf-8"):
                 line = line.strip()
