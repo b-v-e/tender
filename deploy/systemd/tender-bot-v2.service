@@ -12,7 +12,7 @@ Restart=always
 RestartSec=5
 # пик ~650 МБ во время расценки; лимит не даёт боту отнять память у sshd при 1 ГБ RAM
 Environment=MALLOC_ARENA_MAX=2
-MemoryHigh=700M
+MemoryHigh=780M
 MemoryMax=850M
 NoNewPrivileges=true
 PrivateTmp=true
