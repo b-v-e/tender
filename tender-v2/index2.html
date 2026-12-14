@@ -95,18 +95,20 @@
 <div class="opts">
   <span>Проверять:</span>
   <span class="seg" id="segScope"><button data-v="all">всё</button><button data-v="smr">только СМР</button></span>
-  <span class="hint">объекты-источники и точный период дат задаются при загрузке КП</span>
+  <span class="hint">можно выбрать сразу несколько файлов: проверяемое КП и ранее согласованные для сравнения</span>
 </div>
 <footer>
   <button class="icon-btn" title="Проверить КП (xlsx)" onclick="fileEst.click()">
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
   </button>
-  <input type="file" id="fileEst" accept=".xlsx,.xlsm">
+  <input type="file" id="fileEst" accept=".xlsx,.xlsm" multiple>
+  <input type="file" id="fileCmp" accept=".xlsx,.xlsm" multiple style="display:none">
   <input type="text" id="q" placeholder="Поиск по согласованным расценкам…">
 </footer>
 <script>
 const chat = document.getElementById('chat');
 const fileEst = document.getElementById('fileEst');
+const fileCmp = document.getElementById('fileCmp');
 const fmt = n => (n == null ? '—' : Number(n).toLocaleString('ru', {maximumFractionDigits: 2}));
 function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
@@ -187,14 +189,43 @@ async function postForm(url, data) {
   return (await fetch(url, {method: 'POST', body: fd})).json();
 }
 
-// ---------- загрузка КП: лист → объекты и период → эталон → проверка
+// ---------- КП для сравнения (ранее согласованные): загрузка одного или нескольких файлов
+async function uploadCompare(files) {
+  const fd = new FormData(); files.forEach(f => fd.append('files', f));
+  try { return await (await fetch('api/compare_upload', {method: 'POST', body: fd})).json(); }
+  catch (e) { return {ok: false, files: [], error: String(e)}; }
+}
+
+// ---------- загрузка КП: (какой файл проверяем) → лист → охват или КП для сравнения → эталон → проверка
 fileEst.onchange = async e => {
-  const f = e.target.files[0]; if (!f) return; e.target.value = '';
-  add('user', fileBubble(esc(f.name), '📄'));
+  const picked = [...e.target.files]; e.target.value = '';
+  if (!picked.length) return;
+  if (picked.length === 1) { startCheck(picked[0], []); return; }
+  add('user', picked.map(f => fileBubble(esc(f.name), '📄')).join(''));
+  const w = add('bot', 'Какой файл проверяем? Остальные будут КП для сравнения (ранее согласованные).');
+  picked.forEach(f => {
+    const b = document.createElement('button'); b.className = 'choice'; b.textContent = f.name;
+    b.onclick = () => { w.textContent = 'Проверяю: ' + f.name; startCheck(f, picked.filter(x => x !== f), true); };
+    w.appendChild(b);
+  });
+};
+
+async function startCheck(f, cmpFiles, shown) {
+  if (!shown) add('user', fileBubble(esc(f.name), '📄'));
   const w0 = add('bot', '<span class="dots">Смотрю листы</span>');
   let info;
   try { info = await postForm('api/sheets', {file: f}); } catch (err) { w0.innerHTML = '⚠️ ' + esc(err); return; }
   if (!info.ok) { w0.innerHTML = '⚠️ ' + esc(info.error || 'ошибка'); return; }
+  info.compare = [];
+  if (cmpFiles.length) {
+    const wc = add('bot', '<span class="dots">Читаю КП для сравнения</span>');
+    const r = await uploadCompare(cmpFiles);
+    info.compare = (r.files || []).filter(x => x.ok);
+    const bad = (r.files || []).filter(x => !x.ok);
+    wc.innerHTML = (info.compare.length ? 'КП для сравнения: ' + info.compare.map(x => `<b>${esc(x.name)}</b> (${x.n} поз.)`).join(', ') : '') +
+      (bad.length ? `<br>⚠️ Не взял: ${bad.map(x => esc(x.name) + ' — ' + esc(x.error)).join('; ')}` : '') +
+      (!info.compare.length && !bad.length ? '⚠️ ' + esc(r.error || 'ошибка') : '');
+  }
   if (info.sheets.length === 1) { w0.remove(); chooseScope(info, info.sheets[0].name); return; }
   w0.textContent = 'Какой лист проверить?';
   info.sheets.forEach(s => {
@@ -206,7 +237,7 @@ fileEst.onchange = async e => {
     b.onclick = () => { w0.textContent = 'Лист: ' + s.name; chooseScope(info, s.name); };
     w0.appendChild(b);
   });
-};
+}
 
 // ---------- объекты и период: объект входящего КП отдельно, объекты-источники — мультивыбор
 async function chooseScope(info, sheet) {
@@ -219,28 +250,86 @@ async function chooseScope(info, sheet) {
   const w = add('bot', '');
   const box = document.createElement('div'); box.className = 'scope'; w.appendChild(box);
 
+  // ---- с чем сравнивать: база согласованных КП или загруженные КП
+  const compare = (info.compare || []).slice();
+  let mode = compare.length ? 'upload' : 'base';
+  const hMode = document.createElement('h4'); hMode.textContent = 'С чем сравнивать';
+  const modeSeg = document.createElement('div'); modeSeg.className = 'chipbox';
+  const mBase = document.createElement('button'); mBase.type = 'button'; mBase.className = 'chip';
+  mBase.textContent = 'с базой согласованных КП';
+  const mUp = document.createElement('button'); mUp.type = 'button'; mUp.className = 'chip';
+  mUp.textContent = 'с загруженными КП';
+  modeSeg.append(mBase, mUp);
+  const cmpBox = document.createElement('div');
+  const cmpList = document.createElement('div'); cmpList.className = 'hint';
+  const cmpAdd = document.createElement('button'); cmpAdd.type = 'button'; cmpAdd.className = 'chip';
+  cmpAdd.textContent = '+ добавить КП для сравнения';
+  const cmpErr = document.createElement('div'); cmpErr.className = 'err';
+  const cmpGo = document.createElement('button'); cmpGo.type = 'button'; cmpGo.className = 'go';
+  cmpGo.textContent = 'Проверить по загруженным КП';
+  cmpBox.append(cmpList, cmpAdd, cmpErr, cmpGo);
+  box.append(hMode, modeSeg, cmpBox);
+  const baseBox = document.createElement('div');
+  const paintCmp = () => {
+    cmpList.innerHTML = compare.length
+      ? 'Цены берутся только из этих КП: ' + compare.map((x, i) =>
+          `<b>${esc(x.name)}</b> <small>(${x.n} поз.${x.date ? ', ' + esc(x.date) : ''})</small> ` +
+          `<a href="#" data-i="${i}" title="убрать">✕</a>`).join(', ')
+      : 'Загрузите одно или несколько ранее согласованных КП — цены будут браться только из них.';
+    cmpGo.disabled = !compare.length;
+  };
+  cmpList.onclick = e => { const a = e.target.closest('a[data-i]'); if (!a) return; e.preventDefault();
+    compare.splice(+a.dataset.i, 1); paintCmp(); };
+  cmpAdd.onclick = () => {
+    fileCmp.onchange = async ev => {
+      const fs = [...ev.target.files]; ev.target.value = ''; if (!fs.length) return;
+      cmpErr.textContent = ''; cmpList.innerHTML = '<span class="dots">Читаю КП для сравнения</span>';
+      const r = await uploadCompare(fs);
+      (r.files || []).filter(x => x.ok).forEach(x => compare.push(x));
+      const bad = (r.files || []).filter(x => !x.ok);
+      if (bad.length) cmpErr.textContent = 'Не взял: ' + bad.map(x => x.name + ' — ' + x.error).join('; ');
+      else if (r.ok === false && r.error) cmpErr.textContent = r.error;
+      paintCmp();
+    };
+    fileCmp.click();
+  };
+  const paintMode = () => {
+    mBase.classList.toggle('on', mode === 'base'); mUp.classList.toggle('on', mode === 'upload');
+    cmpBox.style.display = mode === 'upload' ? '' : 'none';
+    baseBox.style.display = mode === 'base' ? '' : 'none';
+  };
+  mBase.onclick = () => { mode = 'base'; paintMode(); };
+  mUp.onclick = () => { mode = 'upload'; paintMode(); };
+  cmpGo.onclick = () => {
+    if (!compare.length) { cmpErr.textContent = 'Загрузите хотя бы одно КП для сравнения.'; return; }
+    w.innerHTML = 'Сравнение с загруженными КП: <b>' + esc(compare.map(x => x.name).join(', ')) + '</b>';
+    runEstimate(info.fid, sheet, '', null, '', compare.map(x => x.cid));
+  };
+  paintCmp();
+
+  box.appendChild(baseBox);
   const intro = document.createElement('div'); intro.className = 'hint';
   intro.textContent = guess
     ? `Предварительно объект (папка) входящего КП определён по ${from || 'файлу'}: «${title(guess)}». Проверьте его и выберите объекты-источники.`
     : 'Укажите объект входящего КП, объекты-источники согласованных цен и точный период дат.';
-  box.appendChild(intro);
+  baseBox.appendChild(intro);
   const note = document.createElement('div'); note.className = 'hint';
   note.textContent = 'Названия объектов — как папки в базе; часть из них обозначает группу объектов, ' +
     'а не отдельный подпроект. Архивные КП в выборе и проверке не участвуют.';
-  box.appendChild(note);
+  baseBox.appendChild(note);
 
   // объект входящего КП — один, отдельно от источников
   let incoming = guess || '';
   const hIn = document.createElement('h4'); hIn.textContent = 'Объект входящего КП (папка в базе)';
   const inBox = document.createElement('div'); inBox.className = 'chipbox';
-  box.append(hIn, inBox);
+  baseBox.append(hIn, inBox);
 
   // объекты-источники — мультивыбор
   const sources = new Set(guess ? [guess] : []);
   const hSrc = document.createElement('h4'); hSrc.textContent = 'Объекты-источники — папки с согласованными КП (можно несколько)';
   const srcBox = document.createElement('div'); srcBox.className = 'chipbox';
   const srcInfo = document.createElement('div'); srcInfo.className = 'hint';
-  box.append(hSrc, srcBox, srcInfo);
+  baseBox.append(hSrc, srcBox, srcInfo);
 
   const paintIn = () => inBox.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', (c.dataset.v || '') === incoming));
   const paintSrc = () => {
@@ -305,15 +394,15 @@ async function chooseScope(info, sheet) {
     i.onblur = () => {const m = /^(\d{2})(\d{2})(\d{4})$/.exec(i.value.trim()); if(m) i.value = m.slice(1).join('.');};});
   dtInp.value = todayRu();
   dates.append(field('С',df), field('По',dtInp));
-  box.append(hDate,quick,dates,hint);
+  baseBox.append(hDate,quick,dates,hint);
 
   const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'go';
   btn.textContent = 'Подобрать эталон и проверить';
   const err = document.createElement('div'); err.className = 'err';
-  box.append(btn, err);
+  baseBox.append(btn, err);
 
   yearPreset.click();
-  paintIn(); paintSrc();
+  paintIn(); paintSrc(); paintMode();
   btn.onclick = () => {
     err.textContent = '';
     const a = df.value.trim(), b = dtInp.value.trim();
@@ -380,7 +469,7 @@ async function chooseRef(fid, sheet, scope, incoming) {
   }, 300); };
 }
 
-async function runEstimate(fid, sheet, refId, scope, incoming) {
+async function runEstimate(fid, sheet, refId, scope, incoming, compareIds) {
   const w = add('bot', '<span class="dots">Ищу аналоги в согласованных КП</span>');
   const stages = [[0, 'Разбираю файл'], [5, 'Ищу аналоги в выбранных объектах'], [35, 'ИИ сверяет спорные позиции'],
                   [80, 'Записываю файл'], [92, 'Готовлю справку']];
@@ -391,28 +480,34 @@ async function runEstimate(fid, sheet, refId, scope, incoming) {
     } catch (e) {}
   }, 1200);
   try {
-    const res = await postForm('api/estimate', {fid, sheet, ref_file: refId || '',
-                                                date_from: scope.date_from, date_to: scope.date_to,
-                                                objects: JSON.stringify(scope.objects), object: incoming || '',
-                                                only_smr: opts.scope === 'smr' ? '1' : ''});
+    const res = await postForm('api/estimate', compareIds && compareIds.length
+      ? {fid, sheet, compare: JSON.stringify(compareIds), only_smr: opts.scope === 'smr' ? '1' : ''}
+      : {fid, sheet, ref_file: refId || '',
+         date_from: scope.date_from, date_to: scope.date_to,
+         objects: JSON.stringify(scope.objects), object: incoming || '',
+         only_smr: opts.scope === 'smr' ? '1' : ''});
     clearInterval(poll);
     if (!res.ok) { w.innerHTML = '⚠️ ' + esc(res.error || 'ошибка'); return; }
     const money = (res.saved || res.under)
       ? `<div class="stat">${res.saved ? `<i class="g">срезано на <b>${fmt(res.saved)} ₽</b></i>` : ''}` +
         `${res.under ? `<i class="y">ниже согласованных на ${fmt(res.under)} ₽ (оставлено)</i>` : ''}</div>` : '';
     const sc = res.scope || {};
-    const dfRu = sc.date_from_ru || scope.date_from, dtRu = sc.date_to_ru || scope.date_to;
+    const dfRu = sc.date_from_ru || (scope && scope.date_from), dtRu = sc.date_to_ru || (scope && scope.date_to);
     const objs = (sc.objects && sc.objects.length)
       ? sc.objects.map(o => (o && o.name) || (o && o.v) || o).join(', ')
-      : scope.objects.join(', ');
+      : ((scope && scope.objects) || []).join(', ');
+    const scopeLine = res.compare
+      ? `<div class="stat d">Сравнение только с загруженными КП: <b>${esc(res.compare.map(x => x.name + (x.date ? ' от ' + x.date : '')).join(', '))}</b></div>` +
+        (res.compare_skipped && res.compare_skipped.length ? `<div class="stat d">⚠️ Не взяты: ${esc(res.compare_skipped.join('; '))}</div>` : '')
+      : `<div class="stat d">Период согласованных КП: <b>${esc(dfRu)} – ${esc(dtRu)}</b> включительно · ` +
+        `объекты-источники: <b>${esc(objs)}</b></div>`;
     w.innerHTML =
       fileBubble(`<a href="${res.download}">${esc(res.filename)}</a>`, '⬇️') +
       `<div class="stat"><i class="g">● ${res.exact} аналог</i><i class="y">● ${res.close} близко</i><i class="r">● ${res.none} нет</i>` +
       (res.ref ? `<i class="d">● ${res.ref} по эталону</i>` : '') + `</div>` +
       `<div class="stat d">Подтверждено по цене: ${res.counts?.confirmed ?? 0} · на проверку: ${res.review_count ?? 0}` +
-      `${res.only_smr ? ' · только СМР' : ''}. Цены и формулы оставлены без изменений.</div>` +
-      `<div class="stat d">Период согласованных КП: <b>${esc(dfRu)} – ${esc(dtRu)}</b> включительно · ` +
-      `объекты-источники: <b>${esc(objs)}</b></div>` +
+      `${res.only_smr ? ' · только СМР' : ''}. Цена подрядчика — верхний предел. Если аналог дороже, в Excel будет только примечание; принять можно только снижение.</div>` +
+      scopeLine +
       (res.incoming_object ? `<div class="stat d">объект входящего КП: ${esc(res.incoming_object)}</div>` : '') +
       money;
     if (res.analysis && res.analysis.summary) {
@@ -458,8 +553,8 @@ document.body.addEventListener('dragover', e => { e.preventDefault(); document.b
 document.body.addEventListener('dragleave', () => document.body.classList.remove('drop'));
 document.body.addEventListener('drop', e => {
   e.preventDefault(); document.body.classList.remove('drop');
-  const f = e.dataTransfer.files[0];
-  if (f) { const dt = new DataTransfer(); dt.items.add(f); fileEst.files = dt.files; fileEst.dispatchEvent(new Event('change')); }
+  const fs = [...e.dataTransfer.files];
+  if (fs.length) { const dt = new DataTransfer(); fs.forEach(f => dt.items.add(f)); fileEst.files = dt.files; fileEst.dispatchEvent(new Event('change')); }
 });
 </script>
 </body>

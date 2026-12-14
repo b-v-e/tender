@@ -4,7 +4,8 @@
 
   * цены — ТОЛЬКО из действующих согласованных КП (tender2.db), минимальная за период (6/12/24 мес.);
   * завышена → срезается до согласованной (красная заливка, «было» зачёркнуто в примечании);
-    занижена → не трогаем, зелёное предупреждение; пусто → проставляем синим;
+    занижена → не трогаем, зелёное предупреждение;
+  * пусто/ноль/формула → НЕ заполняем: цена подрядчика — верхний предел, только пояснение;
   * аналог есть только старше периода → цену не меняем, ячейка жёлтая, «старая расценка — проверьте индексацию»;
   * примечания — ДВА столбца справа: «работы (СМР)» и «материалы и оборудование»;
   * режим «только СМР» — материалы не проверяются;
@@ -12,6 +13,7 @@
 """
 import datetime as dt
 import json
+import math
 import os
 import re
 import sqlite3
@@ -212,6 +214,124 @@ def component_ref(agg, comp, history_rows=None):
     return None, None
 
 
+# ------------------------------------------------------------------ защита записи цен
+# Legacy-режим тоже обязан соблюдать «потолок»: цена подрядчика — верхний
+# предел. В ячейку можно записать только положительное конечное число строго
+# ниже уже известной положительной числовой цены. Пустые/нулевые/формульные
+# ячейки не заполняются, отсутствие согласованной цены — fail closed.
+
+LEGACY_PRICE_EPS = 0.009
+
+
+def _is_formula_value(value):
+    """Ячейка содержит формулу: строка «=…» или объект формулы openpyxl."""
+    if isinstance(value, str):
+        return value.startswith("=")
+    return type(value).__name__ in ("ArrayFormula", "DataTableFormula")
+
+
+def _finite_number(value):
+    """float для конечного числа (int/float, не bool), иначе None."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _finite_positive(value):
+    num = _finite_number(value)
+    return num if num is not None and num > 0 else None
+
+
+def _finite_non_negative(value):
+    num = _finite_number(value)
+    return num if num is not None and num >= 0 else None
+
+
+def _legacy_price_plan(cur_value, good, is_formula=False):
+    """Fail-closed решение по одной ценовой ячейке legacy-режима.
+
+    Разрешены только два исхода без записи (``low``/``equal``) и один с
+    записью (``fix``): снижение до согласованной цены. ``blocked`` означает,
+    что ячейка пустая, нулевая, формула, текст или согласованная цена
+    отсутствует/не положительна — тогда писать нельзя.
+
+    Возвращает dict: action, value, current, source, reason.
+    """
+    formula = bool(is_formula) or _is_formula_value(cur_value)
+    cur_num = None if formula else _finite_number(cur_value)
+    plan = {"action": "blocked", "value": None, "current": cur_num,
+            "source": None, "reason": ""}
+    if formula:
+        plan["reason"] = "текущая цена — формула: не изменяем"
+        return plan
+    if cur_num is None:
+        plan["reason"] = "текущая цена не число: не заполняем"
+        return plan
+    if cur_num <= 0:
+        plan["reason"] = "текущая цена пустая/нулевая: не заполняем"
+        return plan
+    good_num = _finite_positive(good)
+    if good_num is None:
+        plan["reason"] = "нет положительной согласованной цены: fail closed"
+        return plan
+    good_round = round(good_num, 2)
+    if good_round <= 0:
+        plan["reason"] = "согласованная цена после округления не положительна"
+        return plan
+    plan["source"] = good_round
+    if cur_num > good_round + LEGACY_PRICE_EPS:
+        plan.update(action="fix", value=good_round,
+                    reason="завышено — снижаем до согласованной")
+    elif cur_num < good_round - LEGACY_PRICE_EPS:
+        plan.update(action="low", reason="ниже согласованной — оставляем")
+    else:
+        plan.update(action="equal", reason="цена равна согласованной")
+    return plan
+
+
+def _legacy_unit_total_plan(cur_value, component_values, is_formula=False):
+    """Fail-closed пересчёт «итого за ед.» в legacy-режиме.
+
+    ``component_values`` — значения только существующих колонок (материалы и
+    работа). Любой отсутствующий/формульный/нечисловой/отрицательный компонент
+    означает fail closed: итог не пересчитывается. Записывается только число
+    строго ниже текущего положительного числового итога; округление до копеек
+    не может сделать запись выше (равенство в пределах eps — без записи).
+    """
+    formula = bool(is_formula) or _is_formula_value(cur_value)
+    cur_num = None if formula else _finite_number(cur_value)
+    plan = {"action": "blocked", "value": None, "current": cur_num, "reason": ""}
+    if formula:
+        plan["reason"] = "итог — формула: не изменяем"
+        return plan
+    if cur_num is None or cur_num <= 0:
+        plan["reason"] = "итог пустой/нулевой/нечисловой: не заполняем"
+        return plan
+    nums = []
+    for value in component_values:
+        num = _finite_non_negative(value)
+        if num is None:
+            plan["reason"] = "компонент цены отсутствует или не число: fail closed"
+            return plan
+        nums.append(num)
+    if not nums:
+        plan["reason"] = "нет компонентов для пересчёта"
+        return plan
+    new_total = round(sum(nums), 2)
+    if new_total <= 0:
+        plan["reason"] = "новый итог не положителен"
+        return plan
+    if new_total < cur_num - LEGACY_PRICE_EPS:
+        plan.update(action="fix", value=new_total,
+                    reason="итог снижен по компонентам")
+    elif new_total > cur_num + LEGACY_PRICE_EPS:
+        plan["reason"] = "новый итог выше текущего: не пишем"
+    else:
+        plan.update(action="equal", reason="итог не изменился")
+    return plan
+
+
 # ------------------------------------------------------------------ основной метод
 
 def annotate_kp(path, db_path, out_path, use_llm=True, sheet=None, ref_file=None, period_months=12,
@@ -263,21 +383,6 @@ def annotate_kp(path, db_path, out_path, use_llm=True, sheet=None, ref_file=None
     mat_col, work_col, ut_col = first_col("материалы"), first_col("работа"), first_col("итог_ед")
     gen_col = next((c for c, k in zip(price_cols, labels) if k is None), None)
     multi = bool(mat_col or work_col)
-
-    # кеш значений формульных ячеек цен
-    price_cache = {}
-    if price_cols:
-        try:
-            wbc = openpyxl.load_workbook(path, read_only=True, data_only=True)
-            wsc = wbc[sheet]
-            lo, hi = min(price_cols), max(price_cols)
-            for ridx, row in enumerate(wsc.iter_rows(min_col=lo, max_col=hi, values_only=True), 1):
-                for cidx, v in zip(range(lo, hi + 1), row):
-                    if cidx in price_cols and isinstance(v, (int, float)):
-                        price_cache[(ridx, cidx)] = float(v)
-            wbc.close()
-        except Exception:
-            price_cache = {}
 
     wrap = Alignment(wrap_text=True, vertical="top")
     blue = Font(color="1F6FEB", bold=True)
@@ -370,8 +475,8 @@ def annotate_kp(path, db_path, out_path, use_llm=True, sheet=None, ref_file=None
                     hist_cache[key] = m.history(list(key))
                 good, src = component_ref(agg, comp, hist_cache.get(key))
                 lbl = {"total": "", "работа": " (работа)", "материалы": " (материалы)"}[comp]
-                if good is not None and good <= 0:
-                    good = None        # в согласованной цене этот компонент не выделен (0) — не сравниваем
+                if _finite_positive(good) is None:
+                    good = None        # нет выделенной положительной согласованной цены — fail closed
                 if good is None:
                     blocks.append(f"Согласованная цена{lbl}: нет разбивки по материалам/работе — "
                                   f"полная {fmt_price(agg['ref']['price'])} ₽/{agg['ref']['unit'] or '-'}")
@@ -394,51 +499,48 @@ def annotate_kp(path, db_path, out_path, use_llm=True, sheet=None, ref_file=None
                     blocks.append(head + "\n")
                     if col:
                         pc = ws.cell(row=it["row"], column=col)
-                        cur = pc.value
-                        cur_num = None
-                        if isinstance(cur, str) and cur.startswith("="):
-                            cur_num = price_cache.get((it["row"], col))
-                        elif isinstance(cur, (int, float)):
-                            cur_num = float(cur)
-                        good = round(float(good), 2)
-                        if cur in (None, "", 0) and good > 0:
-                            pc.value = good
-                            pc.font = blue
-                            st["filled"] += 1
-                            changed_row = True
-                            blocks.append("Цена была пустой — проставлена согласованная\n")
-                        elif cur_num is not None and cur_num > good + 0.009:
+                        plan = _legacy_price_plan(pc.value, good)
+                        cur_num = plan["current"]
+                        if plan["action"] == "fix":
+                            old_num, new_num = cur_num, plan["value"]
                             blocks.insert(0, TextBlock(InlineFont(strike=True, color="FF0000"),
-                                                       f"Было: {fmt_price(cur_num)}"))
-                            blocks.insert(1, f" → {fmt_price(good)} (завышено на "
-                                             f"{(cur_num / good - 1) * 100:.0f}%)\n")
-                            pc.value = good
+                                                       f"Было: {fmt_price(old_num)}"))
+                            blocks.insert(1, f" → {fmt_price(new_num)} (завышено на "
+                                             f"{(old_num / new_num - 1) * 100:.0f}%)\n")
+                            pc.value = new_num
                             pc.font = blue
                             fills.append((col, RED))
                             changed_row = True
                             st["fixed"] += 1
-                            st["saved"] += (cur_num - good) * (it["qty"] or 0)
-                        elif cur_num is not None and cur_num < good - 0.009:
+                            st["saved"] += (old_num - new_num) * (it["qty"] or 0)
+                        elif plan["action"] == "low":
                             blocks.insert(0, TextBlock(InlineFont(color="2E7D32", b=True),
-                                                       f"Ниже согласованной на {(1 - cur_num / good) * 100:.0f}%: "
-                                                       f"{fmt_price(cur_num)} против {fmt_price(good)} — оставлено\n"))
+                                                       f"Ниже согласованной на "
+                                                       f"{(1 - cur_num / plan['source']) * 100:.0f}%: "
+                                                       f"{fmt_price(cur_num)} против "
+                                                       f"{fmt_price(plan['source'])} — оставлено\n"))
                             st["low"] += 1
-                            st["under"] += (good - cur_num) * (it["qty"] or 0)
+                            st["under"] += (plan["source"] - cur_num) * (it["qty"] or 0)
             elif res["status"] == "close" and agg:
                 blocks.append(f"Похожее: {fmt_price(agg['ref']['price'])} ₽/{agg['ref']['unit'] or '-'} "
                               f"({fmt_date(agg['ref']['kp_date'])}) — справочно\n")
             notes[ncol].extend(blocks)
         for col, fill in fills:
             ws.cell(row=it["row"], column=col).fill = fill
-        # «итого за ед.» числом (не формулой) — пересчитываем из новых материалов и работы
+        # «итого за ед.» числом (не формулой): только снижение и только из
+        # известных неотрицательных компонентов — иначе fail closed (не пишем).
         if multi and ut_col and changed_row:
             uc = ws.cell(row=it["row"], column=ut_col)
-            if not (isinstance(uc.value, str) and uc.value.startswith("=")):
-                mv = ws.cell(row=it["row"], column=mat_col).value if mat_col else 0
-                wv = ws.cell(row=it["row"], column=work_col).value if work_col else 0
-                if isinstance(mv or 0, (int, float)) and isinstance(wv or 0, (int, float)):
-                    uc.value = round((mv or 0) + (wv or 0), 2)
-                    uc.font = blue
+            component_values = []
+            for c in (mat_col, work_col):
+                if c is None:
+                    component_values.append(0.0)
+                else:
+                    component_values.append(ws.cell(row=it["row"], column=c).value)
+            total_plan = _legacy_unit_total_plan(uc.value, component_values)
+            if total_plan["action"] == "fix":
+                uc.value = total_plan["value"]
+                uc.font = blue
         for ncol, blocks in notes.items():
             if not blocks and not (ncol == comps[0][2] and src_lines):
                 continue
@@ -711,6 +813,325 @@ def _checked_price_state(item, ws, ws_data, price_cols, labels, only_smr, get_le
     return out
 
 
+# ------------------------------------------------------------------ строгий режим: низкая цена
+#
+# Строгий режим не меняет цены. Но если цена КП НИЖЕ сопоставимого ориентира,
+# это нужно показать отдельной заметкой (как в обычном режиме): не «завышение»,
+# а повод проверить комплектность/условия. Заметка строится ПО КОМПОНЕНТАМ
+# (материалы/работа), а при наличии — по внутреннему расчёту-основанию.
+# Нулевые, пустые и формульные цены не сравниваются и не предлагаются к записи.
+
+_COMPONENT_INPUT = {"total": "price", "mat": "mat", "work": "work"}
+_COMPONENT_LABEL = {"total": "", "mat": "материалы", "work": "работа"}
+
+
+def _is_reference_role(role):
+    """Точная строка основания/охвата (в т.ч. внутренний расчёт), НЕ «похожая»."""
+    s = str(role or "").strip().lower().replace("ё", "е")
+    if not s or any(x in s for x in ("похож", "справочн", "близк", "вариант")):
+        return False
+    return (s.startswith("источник") or s.startswith("охват")
+            or "внутрен" in s or "расчет" in s or "калькуляц" in s)
+
+
+def _comp_key(value):
+    """'mat'/'материалы'/... → 'total'|'mat'|'work' (или None)."""
+    if _td is None:
+        raw = str(value or "").strip().lower().replace("ё", "е")
+        if raw.startswith("матер") or raw in ("mat", "material"):
+            return "mat"
+        if raw.startswith("работ") or raw in ("work", "labor", "labour", "смр"):
+            return "work"
+        if raw in ("total", "итог", "итого", "price", "цена"):
+            return "total"
+        return None
+    return _td._normal_component(value)
+
+
+def _positive_number(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v in (float("inf"), float("-inf")) or v <= 0:
+        return None
+    return v
+
+
+def _component_current(inp, comp):
+    """Текущая цена компонента КП; None для пустого/нулевого (запись недоступна)."""
+    return _positive_number((inp or {}).get(_COMPONENT_INPUT.get(comp, "price")))
+
+
+def _option_source_text(option):
+    """Короткая, но полная ссылка на источник варианта (файл/лист/строка/объект)."""
+    option = option or {}
+    bits = []
+    fname = str(option.get("file") or "").strip()
+    if fname and fname != "—":
+        bits.append(f"«{fname}»")
+    sheet = str(option.get("sheet") or "").strip()
+    if sheet and sheet != "—":
+        bits.append(f"лист «{sheet}»")
+    row = option.get("row")
+    if row not in (None, ""):
+        bits.append(f"строка {row}")
+    obj = str(option.get("object_name") or "").strip()
+    if not obj and option.get("object") not in (None, ""):
+        try:
+            obj = str(_strict.display_object(option.get("object")) or "").strip()
+        except Exception:
+            obj = ""
+    if obj and obj != "—":
+        bits.append(obj)
+    return ", ".join(bits)
+
+
+def _strict_reference_values(pos, item_unit=None):
+    """Сопоставимые ориентиры по компонентам: только точные строки охвата/основания.
+
+    «Похожие» и «справочные» варианты ориентиром не считаются. Если по компоненту
+    встречается несколько разных цен — ориентир неоднозначен и не используется
+    (минимум не выбираем). Пустые/нулевые значения пропускаются.
+    """
+    buckets = {"total": {}, "mat": {}, "work": {}}
+    unit_key = _strict.norm_unit(item_unit) if item_unit else None
+    for option in (pos or {}).get("options") or []:
+        if not _is_reference_role(option.get("role")):
+            continue
+        opt_unit = str(option.get("unit") or "").strip()
+        if unit_key is not None:
+            if not opt_unit or _strict.norm_unit(opt_unit) != unit_key:
+                continue
+        for comp, key in (("total", "price"), ("mat", "price_mat"), ("work", "price_work")):
+            value = _positive_number(option.get(key))
+            if value is None:
+                continue
+            buckets[comp].setdefault(round(value, 2), option)
+    out = {}
+    for comp, values in buckets.items():
+        if len(values) == 1:
+            value, option = next(iter(values.items()))
+            out[comp] = {"value": value, "option": option}
+    return out
+
+
+def _strict_low_notes(pos, inp, targets, internal=False):
+    """Компоненты, где цена КП строго НИЖЕ сопоставимого ориентира.
+
+    Возвращает список dict с готовым текстом. Сравнение не выполняется для
+    формульных, пустых и нулевых цен; особые условия/близкие/«нет аналога» —
+    не сопоставимый ориентир. Источники сохраняются в тексте.
+    """
+    if not pos or pos.get("has_formula") or pos.get("special") or pos.get("close") or pos.get("no_analogue"):
+        return []
+    refs = _strict_reference_values(pos, (pos.get("item") or {}).get("unit"))
+    out = []
+    for target in targets or []:
+        comp = _comp_key(target.get("component"))
+        if comp not in refs:
+            continue
+        cur = _component_current(inp, comp)
+        if cur is None:
+            continue
+        ref = refs[comp]["value"]
+        if cur >= ref - _strict.PRICE_EPS:
+            continue
+        pct = max(0.0, (1.0 - cur / ref) * 100.0)
+        label = _COMPONENT_LABEL.get(comp, "")
+        suffix = f" ({label})" if label else ""
+        where = "внутреннего расчёта" if internal else "сопоставимого ориентира"
+        unit = str((pos.get("item") or {}).get("unit") or "ед.").strip() or "ед."
+        text = (f"Ниже {where}{suffix} на {pct:.0f}%: {_strict.fmt_price(cur)} против "
+                f"{_strict.fmt_price(ref)} ₽/{unit} — цена КП не изменяется.")
+        source = _option_source_text(refs[comp].get("option"))
+        if source:
+            text += f" Источник: {source}."
+        out.append({"component": comp, "current": cur, "reference": ref,
+                    "percent": pct, "text": text, "source": source,
+                    "internal": bool(internal)})
+    return out
+
+
+def _strict_low_text(notes):
+    return " ".join(n["text"] for n in notes if n.get("text"))
+
+
+def _strict_option_groups(pos, inp, targets):
+    """Разложить варианты по направлениям для каждого компонента.
+
+    lower — ниже текущей цены КП (кандидаты к принятию);
+    higher — выше (ТОЛЬКО справочно, не действие);
+    same — совпадает; blocked — цену нельзя записать (пусто/0/формула).
+    """
+    groups = {}
+    if _td is None:
+        return groups
+    for target in targets or []:
+        comp = _comp_key(target.get("component"))
+        if not comp:
+            continue
+        cur = _component_current(inp, comp)
+        slot = {"current": cur, "lower": [], "higher": [], "same": [], "blocked": []}
+        seen = set()
+        for option in (pos or {}).get("options") or []:
+            value = _td.component_value(option, comp)
+            if value is None:
+                continue
+            sig = (round(float(value), 2), option.get("file"), option.get("sheet"), option.get("row"))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            if cur is None:
+                slot["blocked"].append(option)
+            elif value < cur - _strict.PRICE_EPS:
+                slot["lower"].append(option)
+            elif value > cur + _strict.PRICE_EPS:
+                slot["higher"].append(option)
+            else:
+                slot["same"].append(option)
+        groups[comp] = slot
+    return groups
+
+
+def _strict_option_numbered(options):
+    return "\n".join(f"{i}. {_strict.option_text(o)}" for i, o in enumerate(options or [], 1))
+
+
+def _strict_option_groups_text(groups):
+    """Текст комментария: ниже и выше цены КП — РАЗДЕЛЬНО, источники сохранены."""
+    blocks = []
+    for comp in ("mat", "work", "total"):
+        slot = (groups or {}).get(comp)
+        if not slot:
+            continue
+        label = _COMPONENT_LABEL.get(comp, "")
+        suffix = f" ({label})" if label else ""
+        if slot.get("lower"):
+            blocks.append(f"Ниже цены КП{suffix} — возможные предложения:\n"
+                          + _strict_option_numbered(slot["lower"]))
+        if slot.get("higher"):
+            blocks.append(f"Выше цены КП{suffix} — ТОЛЬКО справочно, НЕ применяется:\n"
+                          + _strict_option_numbered(slot["higher"]))
+        if slot.get("blocked"):
+            blocks.append(f"Цена КП{suffix} не задана/0 или формула — запись недоступна, "
+                          f"варианты ТОЛЬКО справочно:\n" + _strict_option_numbered(slot["blocked"]))
+    return "\n\n".join(blocks)
+
+
+def _strict_high_summary(groups):
+    """Короткая пометка в основной заметке: выше/не записывается — не действие."""
+    higher = sum(len((s or {}).get("higher") or []) for s in (groups or {}).values())
+    blocked = sum(len((s or {}).get("blocked") or []) for s in (groups or {}).values())
+    bits = []
+    if higher:
+        bits.append(f"Вариантов выше цены КП: {higher} — только справочно, не применяется.")
+    if blocked:
+        bits.append("Цена не задана/0 — запись вариантов недоступна.")
+    return " ".join(bits)
+
+
+def _strict_note_marker(pos):
+    """Короткий префикс видимой заметки (M): низкая цена / высокие варианты."""
+    marks = []
+    low = (pos or {}).get("low") or []
+    if low:
+        names = []
+        for n in low:
+            label = _COMPONENT_LABEL.get(n.get("component"), "")
+            names.append((label + " " if label else "") + f"−{n.get('percent', 0):.0f}%")
+        marks.append("Ниже ориентира: " + ", ".join(names))
+    groups = (pos or {}).get("_option_groups") or {}
+    if any((s or {}).get("higher") for s in groups.values()):
+        marks.append("выше КП: справочно")
+    if any((s or {}).get("blocked") for s in groups.values()):
+        marks.append("цена не задана: запись недоступна")
+    return ("[" + "; ".join(marks) + "] ") if marks else ""
+
+
+def _strict_filter_actionable(ws, rows):
+    """Оставить только предложения НИЖЕ текущей цены и только в записываемую ячейку.
+
+    Выше/равно, пусто/0 и формула — не действия (возвращаются в dropped со
+    ссылкой на источник, чтобы их можно было показать справочно).
+    """
+    if _td is None:
+        return list(rows or []), []
+    from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+    kept, dropped = [], []
+    for rec in rows or []:
+        coord = str(rec.get("target_cell") or "")
+        info, cur = {}, None
+        try:
+            letters, row = coordinate_from_string(coord)
+            info = _td.target_info(ws, row, column_index_from_string(letters))
+        except Exception:
+            info = {}
+        if info.get("ok"):
+            cur = info.get("value")
+        price = _positive_number(rec.get("price"))
+        cur_pos = _positive_number(cur)
+        if not info.get("ok"):
+            if info.get("formula"):
+                reason = "целевая ячейка содержит формулу — не перезаписывается"
+            elif info.get("merged"):
+                reason = "целевая ячейка входит в объединённый диапазон"
+            else:
+                reason = "целевая ячейка недоступна: " + str(info.get("reason") or "")
+        elif cur_pos is None:
+            reason = "цена КП пустая/0 — запись не предлагается"
+        elif price is None:
+            reason = "у предложения нет числовой цены"
+        elif price >= cur_pos - _strict.PRICE_EPS:
+            reason = (f"цена не ниже текущей: {_strict.fmt_price(price)} против "
+                      f"{_strict.fmt_price(cur)}")
+        else:
+            kept.append(rec)
+            continue
+        item = dict(rec)
+        item["_drop_reason"] = reason
+        item["_current"] = cur
+        dropped.append(item)
+    return kept, dropped
+
+
+# RETAINED_PRICE_BLUE: color the contractor's price, not the offer or status.
+def _price_overlay(ws, initial):
+    from openpyxl.styles import PatternFill
+    from openpyxl.formatting.rule import FormulaRule
+    from openpyxl.formatting.rule import CellIsRule
+    blue = PatternFill('solid', fgColor='FFA9CEFA', bgColor='FFA9CEFA')
+    reduced = PatternFill('solid', fgColor='FFC6EFCE', bgColor='FFC6EFCE')
+    static, interactive = [], []
+    for key, original in initial.items():
+        c = ws[key]
+        if c.value == original:
+            static.append(key)
+        elif isinstance(original, (int, float)) and c.data_type == 'f':
+            interactive.append((key, original))
+        else:
+            continue
+        c.fill = blue
+    # Our price-cell rules must outrank the existing row-wide accept/reject colors.
+    n = (len(static)+149)//150 + 2*len(interactive)
+    if n:
+        cf = ws.conditional_formatting
+        for rng in list(cf):
+            for rule in cf[rng]: rule.priority += n
+        priority = 0
+        def add(ref, rule):
+            nonlocal priority
+            priority += 1
+            rule.priority = priority
+            cf.add(ref, rule)
+        for start in range(0,len(static),150):
+            add(' '.join(static[start:start+150]), FormulaRule(formula=['TRUE'], fill=blue, stopIfTrue=True))
+        for key, orig in interactive:
+            # Test the actual result, not the dropdown: rejected/invalid offers retain the original.
+            add(key, CellIsRule(operator='equal', formula=[str(orig)], fill=blue, stopIfTrue=True))
+            add(key, CellIsRule(operator='notEqual', formula=[str(orig)], fill=reduced, stopIfTrue=True))
+
+
 def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file=None,
                      period_months=None, only_smr=False, progress=None, object_pref=None, scope=None,
                      decision_mode=None):
@@ -824,6 +1245,9 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
     # выпадающий список + формула в ячейке цены. Если M занята — первая
     # свободная полоса колонок после таблицы.
     inline_targets = _decision_targets(price_cols, labels, only_smr) if (_td is not None and not decision_mode) else []
+    # Компоненты для заметок о низкой цене и для разделения вариантов «ниже/выше»
+    # считаем ВСЕГДА: даже в режиме листа решений и без модуля решений.
+    note_targets = _decision_targets(price_cols, labels, only_smr)
     width_needed = 1 + (1 + len(inline_targets) if inline_targets else 1)
 
     def run_free(start):
@@ -862,8 +1286,18 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
 
     counts = {k: 0 for k in ("confirmed", "differs", "review", "no_analogue", "disputed",
                              "special", "close", "basis_found", "basis_not_found",
-                             "basis_ambiguous", "basis_out_of_scope", "skipped_mat")}
+                             "basis_ambiguous", "basis_out_of_scope", "skipped_mat",
+                             "low", "higher_blocked")}
     positions = []
+    initial_price_cells = {}
+    # First actual component column only; ignore duplicated amendment blocks, subtotals and non-price cells.
+    checked_cols = _first_component_columns(price_cols, labels)
+    parts = [checked_cols.get(k) for k in (('работа',) if only_smr else ('работа', 'материалы'))]
+    parts = [c for c in parts if c is not None]
+    if not parts and not only_smr:
+        total = checked_cols.get('итог_ед')
+        general = [c for c,lab in zip(price_cols, labels) if not lab]
+        parts = [total] if total is not None else (general if len(general)==2 else general[:1])
     import arsenal_basis
     calc_book = arsenal_basis.Workbook(path, loaded=wb)
     calc_cols = tuple(next((c for c, k in zip(price_cols, labels) if k == kind), None) for kind in ('материалы', 'работа'))
@@ -930,7 +1364,32 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
             pos["internal_basis"] = bool(cell and cell.get("internal")) or bool(
                 basis and basis.get("doc_status") == "internal_calc")
             pos["has_formula"] = bool(has_formula)
+
+            # Низкая цена: сравнение по компонентам с СОПОСТАВИМЫМ ориентиром
+            # (точная строка основания/охвата, в т.ч. внутренний расчёт).
+            low_notes = _strict_low_notes(pos, inp, note_targets,
+                                          internal=pos["internal_basis"])
+            if low_notes:
+                pos["low"] = low_notes
+                counts["low"] += 1
+                pos["basis"] = ((pos.get("basis") or "").rstrip() + " "
+                                + _strict_low_text(low_notes)).strip()
+            # Варианты «ниже/выше» разделяем уже здесь: выше цены КП не должно
+            # выглядеть действием, источники остаются в примечании.
+            option_groups = _strict_option_groups(pos, inp, note_targets)
+            if option_groups:
+                pos["_option_groups"] = option_groups
+                counts["higher_blocked"] += sum(
+                    len((s or {}).get("higher") or []) for s in option_groups.values())
+                high_summary = _strict_high_summary(option_groups)
+                if high_summary:
+                    pos["basis"] = ((pos.get("basis") or "").rstrip() + " "
+                                    + high_summary).strip()
             positions.append(pos)
+            for col in parts:
+                c = ws.cell(it['row'], col)
+                if c.data_type == 'f' or (isinstance(c.value, (int, float)) and not isinstance(c.value, bool)):
+                    initial_price_cells[c.coordinate] = c.value
 
             state = pos["state"]
             if state == _strict.STATE_CONFIRMED:
@@ -957,6 +1416,11 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                 counts["basis_out_of_scope"] += 1
 
             main, alt = _strict.note_lines(pos)
+            split_text = _strict_option_groups_text(pos.get("_option_groups") or {})
+            if split_text:
+                # Ниже и выше цены КП — отдельными блоками; выше помечено как
+                # справочное и не выглядит доступным действием.
+                alt = split_text
             opts_count = len(pos.get("options") or [])
             if _td is not None:
                 # окончательный короткий текст — после построения предложений (ниже)
@@ -966,6 +1430,7 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                 visible = (f"Статус: {pos['state']}"
                            + (f" · подробности в примечании" if main else ""))[:240]
                 comment_text = (main + ("\n\n" + alt if alt else "")).strip()
+            visible = _strict_note_marker(pos) + visible
             c1 = ws.cell(row=it["row"], column=note_main)
             c1.value = visible
             c1.font = dim
@@ -1026,6 +1491,10 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                         dec_con.close()
                     except Exception:
                         pass
+            # Только НИЖЕ текущей цены и только в записываемую ячейку. Всё, что
+            # выше/равно, пусто/0 или формула, — не действие (остаётся в
+            # примечании со ссылкой на источник).
+            inline_rows, dropped_inline = _strict_filter_actionable(ws, inline_rows)
             offers = _td.pick_inline_offers(inline_rows)
             hint_by_row = {}
             for h in close_suggestions:
@@ -1035,7 +1504,8 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                 if r is None:
                     continue
                 c1 = ws.cell(row=r, column=note_main)
-                c1.value = _td.compact_note(p, offers.get(r), None if r in offers else hint_by_row.get(r))
+                visible = _td.compact_note(p, offers.get(r), None if r in offers else hint_by_row.get(r))
+                c1.value = _strict_note_marker(p) + visible
             rows_all = [it["row"] for it in items]
             counts["inline_decisions"] = _td.apply_inline_decisions(
                 ws, offers, decision_col=note_alts, price_cols=offer_cols,
@@ -1071,6 +1541,29 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                         dec_con.close()
                     except Exception:
                         pass
+            # Ниже цены КП — можно принять; выше/равно, пусто/0, формула —
+            # только справочно. Из листа решений такие строки исключаются.
+            decisions, dropped_dec = _strict_filter_actionable(ws, decisions)
+            if dropped_dec:
+                from openpyxl.utils.cell import coordinate_from_string as _cfs
+                kept_rows = set()
+                for _rec in decisions:
+                    try:
+                        kept_rows.add(_cfs(str(_rec.get("target_cell") or ""))[1])
+                    except Exception:
+                        pass
+                for _rec in dropped_dec:
+                    try:
+                        _row = _cfs(str(_rec.get("target_cell") or ""))[1]
+                    except Exception:
+                        _row = None
+                    if _row in kept_rows:
+                        continue       # у строки есть более низкий вариант — решение остаётся
+                    decision_unsupported.append({
+                        "row": _row, "name": _rec.get("name"), "state": None,
+                        "reason": ("Вариант не применён: " + str(_rec.get("_drop_reason") or
+                                                                   "цена не ниже текущей")),
+                        "skipped_options": [], "partial": False})
             instructions = (
                 f"Строгая проверка: {period}; объекты: {obj_names}. "
                 f"Строк-предложений: {len(decisions)} (только проверенные цели и источники). "
@@ -1087,13 +1580,25 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
             # Явно объясняем, почему часть позиций не стала действием (в комментарии,
             # а не отдельным «мета»-листом).
             by_row = {(p.get("item") or {}).get("row"): p for p in positions}
+            from openpyxl.utils.cell import coordinate_from_string as _cfs2
+            decided_rows = set()
+            for _rec in decisions:
+                try:
+                    decided_rows.add(_cfs2(str(_rec.get("target_cell") or ""))[1])
+                except Exception:
+                    pass
             for u in decision_unsupported:
                 p = by_row.get(u.get("row"))
                 if not p:
                     continue
+                # Если по строке уже есть хотя бы одно действие (например, ниже
+                # цены КП), «Решение недоступно» не пишем: иначе более низкое
+                # предложение выглядело бы отменённым из-за «высокого» варианта.
+                prefix = ("Часть вариантов не применена: " if u.get("row") in decided_rows
+                          else "Решение недоступно: ")
                 c1 = ws.cell(row=u["row"], column=note_main)
                 try:
-                    _td.set_comment(c1, "Решение недоступно: " + str(u.get("reason") or ""))
+                    _td.set_comment(c1, prefix + str(u.get("reason") or ""))
                 except Exception:
                     pass
         elif decision_unsupported:
@@ -1108,6 +1613,7 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                 except Exception:
                     pass
 
+    _price_overlay(ws, initial_price_cells)
     wb.save(out_path)
     prog(94)
 
@@ -1123,7 +1629,8 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
                      f"{p['state']}: {str(p.get('basis') or '')[:200]}")
     summary = (f"Строгий режим: {period}, объекты: {obj_names}. Позиций {len(positions)}"
                + (f" (пропущено материалов: {counts['skipped_mat']})" if only_smr else "")
-               + f"; подтверждено {counts['confirmed']}, на проверку {review_count} "
+               + f"; подтверждено {counts['confirmed']}, ниже ориентира {counts['low']}, "
+               f"на проверку {review_count} "
                f"(спорных {counts['disputed']}, особых {counts['special']}, близких {counts['close']}). "
                f"Цены и формулы не изменялись; скользящий период не применяется.")
     review_out = []
@@ -1139,14 +1646,17 @@ def _annotate_strict(path, db_path, out_path, use_llm=True, sheet=None, ref_file
             "basis_result": p.get("basis_result"),
             "special": p.get("special"), "disputed": p.get("disputed"),
             "close": p.get("close"), "no_analogue": p.get("no_analogue"),
+            "low": p.get("low") or None,
             "options": options,
         })
 
     return {
         "ok": True, "mode": "strict", "sheet": sheet, "n": len(items),
         "tested": len(positions), "exact": exact, "close": close, "none": none, "ref": ref,
-        "fixed": 0, "low": 0, "filled": 0, "old": 0,
+        "fixed": 0, "low": counts["low"], "filled": 0, "old": 0,
         "saved": 0.0, "under": 0.0, "skipped_mat": counts["skipped_mat"],
+        "higher_blocked": counts["higher_blocked"],
+        "options_blocked": counts["higher_blocked"],
         "own_object": 0, "other_object": 0,
         "period_months": None, "only_smr": bool(only_smr),
         "ref_file": ref_id if ref_id is not None else ref_file,
@@ -1199,6 +1709,7 @@ def _add_strict_summary(wb, norm, counts, positions, source_name):
         ("Позиций", len(positions)),
         ("Пропущено материалов (СМР)", counts.get("skipped_mat", 0)),
         ("Подтверждено", counts.get("confirmed", 0)),
+        ("Ниже ориентира (цена не изменяется)", counts.get("low", 0)),
         ("Цена отличается", counts.get("differs", 0)),
         ("Требует решения", counts.get("review", 0)),
         ("Нет аналога в охвате", counts.get("no_analogue", 0)),
@@ -1245,8 +1756,9 @@ ANALYSIS_PROMPT = """Ты — ведущий эксперт тендерного
    сколько позиций без аналога.
 2. hints — 0–8 конкретных подсказок по 1–2 предложения с номерами позиций и процентами: аномальные отклонения;
    позиции, где работа и материалы отклоняются в разные стороны (общая сумма маскирует перекос);
-   старые расценки, которые стоит проиндексировать; подозрительные единицы/количества; задвоения; позиции «близкий»,
+   старые расценки (справочно); подозрительные единицы/количества; задвоения; позиции «близкий»,
    по которым нужна ручная проверка. Нет подсказок — пустой список, не выдумывай.
+Цена подрядчика — жёсткий верхний предел. Если цена подрядчика ниже сопоставимой, только отметь разницу; никогда не предлагай повысить или проиндексировать цену КП. При равенстве не предлагай изменений.
 Материалы и работу сравнивай РАЗДЕЛЬНО, если есть разбивка. Пиши сухо, по-русски, с числами.
 ЗАПРЕЩЕНО упоминать ставку НДС и разницу 20%/22%. Ответ — СТРОГО JSON: {{"summary":"…","hints":["…"]}}"""
 

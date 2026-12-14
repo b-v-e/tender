@@ -50,3 +50,7 @@ Thumbs.db
 .idea/
 .vscode/
 ~$*
+
+# --- копии общего кода, которые deploy.sh кладёт рядом с сервисами ---
+tender-v2/etl.py
+warranty-bot/etl.py

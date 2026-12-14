@@ -7,6 +7,11 @@
     (``E:`` — пусто, ``N:<decimal>`` — число, ``F:=...`` — формула);
   * определяет, можно ли по конкретной позиции показать ЛИЦУ действие
     («Предложено»), либо её нужно оставить только в примечании;
+  * разрешает действие только для цены СТРОГО ниже известной положительной
+    числовой исходной цены того же компонента и единицы (формула, пусто,
+    ноль и равная цена действием не становятся), а в формуле ЕСЛИ зашивает
+    исходную цену неизменяемым числовым литералом — даже поднятая/текстовая/
+    пустая редактируемая ячейка предложения не применит цену выше исходной;
   * строит видимый лист «Проверка цен (решение)» с фиксированными колонками
     A..K и книжным (workbook-scoped) именем ``TrestPriceReviewRange``.
 
@@ -111,6 +116,112 @@ def encode_original(value):
         text = _decimal_text(value)
         return f"N:{text}" if text is not None else None
     return None
+
+
+# --------------------------------------------------- строгий «потолок» действия
+# Действие (реальная замена цены) разрешено только тогда, когда исходная
+# цена — известное положительное число, а предлагаемая цена СТРОГО ниже неё.
+# Формула, пустая ячейка, ноль и равная цена действием не становятся.
+
+PRICE_EPS_D = Decimal(str(PRICE_EPS))
+
+
+def _decimal_of(value):
+    """Decimal из числа/строки без локали; None для bool/нечисла/не finite."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, Decimal):
+            d = value
+        elif isinstance(value, float):
+            d = Decimal(repr(value))
+        elif isinstance(value, numbers.Number):
+            d = Decimal(value)
+        elif isinstance(value, str):
+            d = Decimal(value.strip())
+        else:
+            return None
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not isinstance(d, Decimal) or not d.is_finite():
+        return None
+    return d
+
+
+def _original_number(original):
+    """K-код ``N:<decimal>`` → положительный Decimal, иначе None.
+
+    ``E:`` (пусто), ``F:=...`` (формула), ноль и не числа не считаются
+    известной положительной числовой ценой.
+    """
+    if not isinstance(original, str) or not original.startswith("N:"):
+        return None
+    d = _decimal_of(original[2:])
+    if d is None or d <= 0:
+        return None
+    return d
+
+
+def _decimal_literal(d):
+    """Десятичная строка без экспоненты — безопасный числовой литерал Excel."""
+    s = format(d, "f")
+    if s in ("", "-0"):
+        return "0"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def _original_numeric_literal(original):
+    """Неизменяемый числовой литерал исходной цены для формулы ЕСЛИ.
+
+    Возвращается только для известной положительной числовой исходной цены;
+    для формулы/пустой/нулевой — None (действие по такой ячейке запрещено).
+    """
+    d = _original_number(original)
+    return None if d is None else _decimal_literal(d)
+
+
+def _choice_guard(original, price):
+    """Проверить, допустима ли предлагаемая цена как действие. → (ok, reason).
+
+    Требования: исходная цена — известное положительное число (``N:``), не
+    формула (``F:``), не пусто (``E:``) и не ноль; предлагаемая цена — конечное
+    положительное число строго ниже исходной и не равное ей в пределах
+    ``PRICE_EPS``. Сравнение всегда идёт с исходной ценой того же компонента.
+    """
+    if isinstance(original, str) and original.startswith("F:"):
+        return False, "исходная цена — формула"
+    if original in (None, "", "E:"):
+        return False, "исходная цена отсутствует"
+    if not isinstance(original, str) or not original.startswith("N:"):
+        return False, "исходная цена не число"
+    orig = _decimal_of(original[2:])
+    if orig is None:
+        return False, "исходная цена не число"
+    if orig <= 0:
+        return False, "исходная цена не положительная"
+    p = _decimal_of(price)
+    if p is None:
+        return False, "предлагаемая цена не число"
+    if p <= 0:
+        return False, "предлагаемая цена не положительная"
+    if p >= orig:
+        return False, "предлагаемая цена не ниже исходной"
+    if (orig - p) <= PRICE_EPS_D:
+        return False, "предлагаемая цена равна исходной"
+    return True, ""
+
+
+def _row_actionable(rec):
+    """Защита на стороне записи: строка действительно может менять цену."""
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("reference_only") or rec.get("state") not in (None, STATE_PROPOSED):
+        return False
+    if not str(rec.get("unit") or "").strip():
+        return False
+    return _choice_guard(rec.get("original"), rec.get("price"))[0]
 
 
 def safe_text(value):
@@ -255,8 +366,13 @@ def component_value(option, component):
 
 
 def _bad_role(option):
+    """Справочный/похожий/ref-only вариант не может стать действием."""
+    if option.get("reference_only") or option.get("ref_only"):
+        return True
     role = str(option.get("role") or "").strip().lower().replace("ё", "е")
-    return bool(role) and any(x in role for x in ("справочно", "похож", "близк", "вариант"))
+    return bool(role) and any(
+        x in role for x in
+        ("справочно", "справ", "похож", "близк", "вариант", "reference", "sample"))
 
 
 def _source_problem(option, component, item, allowed_keys=None):
@@ -413,6 +529,7 @@ def build_decisions(positions, *, sheet_name, ws, targets, only_smr=False,
             unsupported.append(_unsupported(pos, "нет вариантов с подтверждённым источником"))
             continue
         allowed = pos.get("_allowed_keys")
+        item_unit = str(item.get("unit") or "").strip()
         made_for_pos = 0
         reasons = []
         option_skips = []
@@ -430,7 +547,11 @@ def build_decisions(positions, *, sheet_name, ws, targets, only_smr=False,
             if info["original"] is None:
                 reasons.append("исходное значение целевой ячейки не сериализуется")
                 continue
-            current = info["value"]
+            # Действие возможно только от известной положительной числовой
+            # исходной цены. Формула, пусто, ноль и текст — не действие.
+            if _original_number(info["original"]) is None:
+                reasons.append("исходная цена не является известным положительным числом")
+                continue
             candidates = []
             for option in options:
                 verified_ok, verified = _verified_lookup(option, source_lookup)
@@ -447,11 +568,19 @@ def build_decisions(positions, *, sheet_name, ws, targets, only_smr=False,
                 if price is None:
                     option_skips.append(why)
                     continue
-                if current is not None and abs(float(current) - price) <= PRICE_EPS:
+                cand_unit = str(_option_unit(option) or "").strip()
+                # Сравнение обязано идти в том же компоненте и той же единице,
+                # что и целевая ячейка.
+                if not item_unit or norm_unit(cand_unit) != norm_unit(item_unit):
+                    option_skips.append("единица источника не совпадает с единицей целевой ячейки")
+                    continue
+                ok, guard_reason = _choice_guard(info["original"], price)
+                if not ok:
+                    option_skips.append(guard_reason)
                     continue
                 candidates.append({
                     "price": price,
-                    "unit": str(_option_unit(option) or "").strip(),
+                    "unit": cand_unit,
                     "object": str(_option_object(option) or "").strip(),
                     "fname": str(_option_file(option) or "").strip(),
                     "source_sheet": str(_option_sheet(option) or "").strip(),
@@ -460,7 +589,7 @@ def build_decisions(positions, *, sheet_name, ws, targets, only_smr=False,
                     "component": comp,
                 })
             if not candidates:
-                reasons.append("нет проверенного варианта с отличающейся ценой")
+                reasons.append("нет проверенного варианта с ценой строго ниже исходной")
                 if option_skips:
                     reasons.append("варианты: " + "; ".join(dict.fromkeys(option_skips)))
                 continue
@@ -599,6 +728,11 @@ def write_review_sheet(wb, rows, *, sheet_name=None, instructions=None):
 
     A1 — магия, A2 — инструкция, A3 — резерв под кнопки, A4 — шапка,
     A5..K — только действительные строки. Возвращает (имя листа, ref имени).
+
+    Здесь же — защита на стороне записи: строки без известной положительной
+    числовой исходной цены, с формулой/пустой/нулевой исходной ценой, с
+    равной или более высокой предлагаемой ценой, а также справочные строки
+    отбрасываются, даже если попали в ``rows`` в обход build_decisions().
     """
     from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -629,7 +763,8 @@ def write_review_sheet(wb, rows, *, sheet_name=None, instructions=None):
         c.fill = head_fill
         c.alignment = Alignment(wrap_text=True, vertical="center")
 
-    for r, rec in enumerate(rows or [], 5):
+    safe_rows = [rec for rec in (rows or []) if _row_actionable(rec)]
+    for r, rec in enumerate(safe_rows, 5):
         values = (
             rec.get("target_sheet"), rec.get("target_cell"), rec.get("name"),
             rec.get("object"), rec.get("fname"), rec.get("component"),
@@ -649,7 +784,7 @@ def write_review_sheet(wb, rows, *, sheet_name=None, instructions=None):
         ws.column_dimensions[col].width = width
     ws.freeze_panes = "A5"
 
-    last_row = max(4, 4 + len(rows or []))
+    last_row = max(4, 4 + len(safe_rows))
     ref = bind_review_range(wb, name, last_row)
     return name, ref
 
@@ -678,6 +813,8 @@ def detail_text(pos, main_note, alt_note, unsupported_reason=None):
     chunks = [str(main_note or "").strip()]
     if alt_note:
         chunks.append(str(alt_note).strip())
+    if _contractor_below_reference(pos):
+        chunks.append("Цена подрядчика ниже сопоставимой — изменение не предлагается.")
     if unsupported_reason:
         chunks.append("Решение недоступно: " + str(unsupported_reason).strip())
     text = "\n\n".join(x for x in chunks if x)
@@ -738,10 +875,14 @@ def pick_inline_offers(decision_rows):
 
     На каждую целевую ячейку берётся ПЕРВЫЙ вариант (порядок матчера — самый
     свежий источник); остальные варианты остаются в примечании и считаются в extra.
+    Недействительные строки (исходная цена не положительная/числовая, цена не
+    строго ниже, справочная строка) пропускаются и здесь — защита на записи.
     """
     from openpyxl.utils.cell import coordinate_from_string
     out = {}
     for rec in decision_rows or []:
+        if not _row_actionable(rec):
+            continue
         coord = str(rec.get("target_cell") or "")
         try:
             letters, row = coordinate_from_string(coord)
@@ -755,10 +896,28 @@ def pick_inline_offers(decision_rows):
     return out
 
 
+def _contractor_below_reference(pos):
+    """Описательно: цена подрядчика строго ниже сопоставимой.
+
+    Направление берётся из текста сравнения (``(-12.3%)``), а не из догадок:
+    так одинаково работают итог и режим «только СМР». Это НЕ действие —
+    только пояснение, почему повышение не предлагается.
+    """
+    m = re.search(r"\(\s*([+-]?\d+(?:[.,]\d+)?)\s*%\s*\)", str((pos or {}).get("basis") or ""))
+    if not m:
+        return False
+    try:
+        return float(m.group(1).replace(",", ".")) < 0
+    except (TypeError, ValueError):
+        return False
+
+
 def compact_note(pos, offer=None, suggestion=None):
     """Короткая строка для столбца M (одна строка, без «подробностей»).
 
     Для позиции с предложением: «<статус>: <объект> · КП «<файл>» · <цена> ₽/<ед.>».
+    Для позиции, где цена подрядчика ниже сопоставимой, — только описание
+    «ниже сопоставимой»; повышение никогда не предлагается.
     """
     state = str(pos.get("state") or "Требует решения")
     if state == "Подтверждена":
@@ -787,19 +946,35 @@ def compact_note(pos, offer=None, suggestion=None):
     if pos.get("no_analogue") or state.startswith("Нет аналога"):
         return "Нет аналога в охвате"
     if pos.get("reference_price") is not None:
-        return f"{prefix} · в охвате {_price_ru(pos.get('reference_price'))} ₽ · см. примечание"
+        ref_txt = _price_ru(pos.get("reference_price"))
+        if _contractor_below_reference(pos):
+            return f"{prefix} · ниже сопоставимой ({ref_txt} ₽) · см. примечание"
+        return f"{prefix} · в охвате {ref_txt} ₽ · см. примечание"
     return f"{prefix} · см. примечание"
 
 
+def _inline_price_formula(row, decision_col_letter, offer_col_letter, original_literal):
+    """Формула ЕСЛИ с неизменяемым литералом исходной цены и «потолком».
+
+    Принимаемая цена применяется только если она — число, положительна и
+    СТРОГО ниже исходной. Если редактируемую ячейку предложения подняли выше
+    исходной, затёрли текстом или оставили пустой, формула возвращает
+    неизменяемый числовой литерал исходной цены. Ссылки на целевую ячейку нет:
+    исходная цена зашита литералом и не может быть подменена.
+    """
+    dref = f"${decision_col_letter}{row}"
+    oref = f"${offer_col_letter}{row}"
+    return (f'=IF(AND({dref}="{DECISION_ACCEPT}",ISNUMBER({oref}),'
+            f'{oref}>0,{oref}<{original_literal}),{oref},{original_literal})')
+
+
 def _original_expr(original):
-    """K-код исходного значения → выражение для формулы ЕСЛИ."""
-    if not original or original == "E:":
-        return "0"
-    if original.startswith("N:"):
-        return original[2:] or "0"
-    if original.startswith("F:="):
-        return "(" + original[3:] + ")"
-    return None
+    """Совместимое имя: безопасный литерал исходной цены или None.
+
+    В отличие от прежнего поведения пустая ячейка/формула/ноль больше не
+    превращаются в выражение «0»/«(формула)»: такие строки недействительны.
+    """
+    return _original_numeric_literal(original)
 
 
 def apply_inline_decisions(ws, offers, *, decision_col, price_cols, first_row, last_row):
@@ -808,6 +983,13 @@ def apply_inline_decisions(ws, offers, *, decision_col, price_cols, first_row, l
     :param offers: результат pick_inline_offers().
     :param price_cols: {ключ компонента: номер колонки «предлагаемая цена»}.
     :return: число строк с решением.
+
+    Потолок обеспечивается на уровне формулы: исходная цена зашита
+    неизменяемым числовым литералом, а принимаемая цена применяется только
+    если это число строго ниже исходной. Поднятая/текстовая/пустая ячейка
+    предложения не может применить цену выше исходной. Для строк, где нет
+    известной положительной числовой исходной цены или цена не строго ниже,
+    не создаются ни формула, ни выпадающий список.
     """
     from openpyxl.formatting.rule import FormulaRule
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -826,24 +1008,46 @@ def apply_inline_decisions(ws, offers, *, decision_col, price_cols, first_row, l
     ask_fill = PatternFill("solid", fgColor="FFF2CC")
     made = 0
     touched_cols = set()
-    for row, slot in sorted(offers.items()):
+
+    def _row_no(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 10 ** 9
+
+    for row_key, slot in sorted((offers or {}).items(), key=lambda kv: _row_no(kv[0])):
+        try:
+            row = int(row_key)
+        except (TypeError, ValueError):
+            continue
+        if row <= 0:
+            continue
         written = False
-        for coord, rec in slot["targets"].items():
+        for coord, rec in (slot or {}).get("targets", {}).items():
+            if not _row_actionable(rec):
+                continue
             comp = _component_key(rec.get("component"))
-            pcol = price_cols.get(comp) or next(iter(price_cols.values()), None)
+            # Только колонка того же компонента: никакого переноса цены
+            # «итог» в колонку материалов/работы.
+            pcol = price_cols.get(comp)
             if pcol is None:
                 continue
-            orig = _original_expr(rec.get("original"))
-            if orig is None:
+            literal = _original_numeric_literal(rec.get("original"))
+            if literal is None:
                 continue
-            letters, _ = coordinate_from_string(coord)
-            target = ws[coord]
+            try:
+                letters, _ = coordinate_from_string(str(coord))
+                target = ws[coord]
+            except Exception:
+                continue
+            if isinstance(target, MergedCell):
+                continue
+            offer_letter = get_column_letter(pcol)
             pc = ws.cell(row=row, column=pcol, value=rec.get("price"))
             pc.number_format = "#,##0.00"
             pc.font = Font(bold=True, color="1F6FEB")
             pc.alignment = Alignment(vertical="top")
-            target.value = (f'=IF(${dcol}{row}="{DECISION_ACCEPT}",'
-                            f'${get_column_letter(pcol)}{row},{orig})')
+            target.value = _inline_price_formula(row, dcol, offer_letter, literal)
             touched_cols.add(column_index_from_string(letters))
             written = True
         if written:

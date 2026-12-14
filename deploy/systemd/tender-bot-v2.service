@@ -1,13 +1,24 @@
 [Unit]
-Description=Tender bot v2 (approved-only catalog, beta)
+Description=Tender bot v2 (approved-only catalog)
 After=network.target
 
 [Service]
+User=tender
+Group=tender
 WorkingDirectory=/opt/tender-v2
-EnvironmentFile=-/opt/tender-bot/.env
-ExecStart=/opt/tender-bot/venv/bin/uvicorn app2:app --host 0.0.0.0 --port 8302
+EnvironmentFile=/etc/tender/tender-v2.env
+ExecStart=/opt/venv/bin/uvicorn app2:app --host 0.0.0.0 --port 8302
 Restart=always
 RestartSec=5
+# пик ~650 МБ во время расценки; лимит не даёт боту отнять память у sshd при 1 ГБ RAM
+Environment=MALLOC_ARENA_MAX=2
+MemoryHigh=780M
+MemoryMax=850M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/tender-v2
 
 [Install]
 WantedBy=multi-user.target
