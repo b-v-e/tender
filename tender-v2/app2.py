@@ -23,6 +23,8 @@ from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+import compare_db
+import etl2
 import process2
 from etl import map_object, norm_key
 from matcher2 import Matcher2, features, fts_queries, similarity
@@ -268,6 +270,52 @@ async def sheets(request: Request, file: UploadFile = File(...)):
             "objects": objects, "object_guess": guess, "object_guess_from": where}
 
 
+@app.post("/api/compare_upload")
+async def compare_upload(request: Request, files: list[UploadFile] = File(...)):
+    """КП для сравнения (ранее согласованные): одно или несколько. Проверяем, что в каждом есть
+    позиции с ценами; сама база сравнения собирается при проверке."""
+    out = []
+    for file in files[:compare_db.MAX_COMPARE_FILES]:
+        cid = uuid.uuid4().hex[:10]
+        try:
+            src, name = await save_upload(file, UPLOADS, cid)
+        except UploadError as e:
+            out.append({"ok": False, "name": file.filename, "error": str(e)})
+            continue
+        res = await asyncio.to_thread(compare_db.parse, src)
+        items = compare_db.priced_items(res)
+        if not items:
+            out.append({"ok": False, "name": name, "error": compare_db.problem_text(res)})
+            continue
+        kp_date, _ = etl2.iso_date((res.get("meta") or {}).get("date"), None, name)
+        out.append({"ok": True, "cid": cid, "name": name, "n": len(items), "date": ru_date(kp_date)})
+    log_event("compare_upload", request, files=[f.get("name") for f in out],
+              ok=sum(1 for f in out if f["ok"]))
+    return {"ok": any(f["ok"] for f in out), "files": out,
+            "error": None if any(f["ok"] for f in out) else "Ни в одном КП для сравнения не найдено позиций с ценами."}
+
+
+def parse_compare(raw):
+    """JSON-массив идентификаторов загруженных КП для сравнения → [(путь, имя)] | None (не задано)."""
+    if not (raw or "").strip():
+        return None, None
+    try:
+        ids = json.loads(raw)
+    except Exception:
+        return None, "Некорректный список КП для сравнения."
+    if not isinstance(ids, list) or not ids or not all(isinstance(x, str) for x in ids):
+        return None, "Некорректный список КП для сравнения."
+    out = []
+    for cid in dict.fromkeys(ids):
+        src, name = saved_upload(cid)
+        if not src:
+            return None, "КП для сравнения не найдено, загрузите заново."
+        out.append(src)
+    if len(out) > compare_db.MAX_COMPARE_FILES:
+        return None, f"КП для сравнения — не больше {compare_db.MAX_COMPARE_FILES} файлов."
+    return out, None
+
+
 @app.post("/api/object_guess")
 async def object_guess(fid: str = Form(...), sheet: str = Form("")):
     """Объект для выбранного листа (если лист выбрали не тот, что предлагался)."""
@@ -352,16 +400,22 @@ def files_search(q: str = "", limit: int = 20, date_from: str = "", date_to: str
 @app.post("/api/estimate")
 async def estimate(request: Request, fid: str = Form(...), sheet: str = Form(""), ref_file: str = Form(""),
                    only_smr: str = Form(""), date_from: str = Form(""), date_to: str = Form(""),
-                   objects: str = Form(""), object: str = Form("")):
+                   objects: str = Form(""), object: str = Form(""), compare: str = Form("")):
     src, fname = saved_upload(fid)
     if not src:
         return JSONResponse({"ok": False, "error": "Файл не найден, загрузите заново."}, status_code=404)
-    scope, err = validate_scope(date_from, date_to, objects)
+    compare_paths, err = parse_compare(compare)
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=422)
-    ref_id, err = check_ref_scope(ref_file, scope)
-    if err:
-        return JSONResponse({"ok": False, "error": err}, status_code=422)
+    if compare_paths:
+        scope, ref_id = None, None      # охват задают сами загруженные КП
+    else:
+        scope, err = validate_scope(date_from, date_to, objects)
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=422)
+        ref_id, err = check_ref_scope(ref_file, scope)
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=422)
     # The reviewed template is configured by the administrator, never by an upload.
     # По умолчанию — .xlsx без макросов: «Принять/Отклонить» выпадающим списком прямо в строке КП.
     # Старый .xlsm с VBA-кнопками — только если явно включён TENDER_XLSM_MACROS=1.
@@ -375,10 +429,19 @@ async def estimate(request: Request, fid: str = Form(...), sheet: str = Form("")
     from tempfile import TemporaryDirectory
     from contextlib import ExitStack
     tmp = ExitStack()
+    db_path, compare_info = DB, None
     try:
+        if compare_paths:
+            db_path = os.path.join(tmp.enter_context(TemporaryDirectory()), "compare.db")
+            try:
+                compare_info = await asyncio.to_thread(compare_db.build, compare_paths, db_path, DB)
+            except compare_db.CompareError as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=422)
+            scope = {"date_from": compare_info["date_from"], "date_to": compare_info["date_to"],
+                     "objects": compare_info["objects"]}
         stage = os.path.join(tmp.enter_context(TemporaryDirectory()), 'review.xlsx') if interactive else out
         res = await asyncio.to_thread(
-            process2.annotate_kp, src, DB, stage, decision_mode=interactive, use_llm=bool(os.environ.get("DEEPSEEK_API_KEY")),
+            process2.annotate_kp, src, db_path, stage, decision_mode=interactive, use_llm=bool(os.environ.get("DEEPSEEK_API_KEY")),
             sheet=sheet or None, ref_file=ref_id, only_smr=only_smr in ("1", "true", "on"),
             progress=lambda p: PROGRESS.__setitem__(fid, p),
             scope={"date_from": scope["date_from"], "date_to": scope["date_to"],
@@ -395,7 +458,15 @@ async def estimate(request: Request, fid: str = Form(...), sheet: str = Form("")
     if not res.get("ok"):
         return JSONResponse(res, status_code=422)
     res.pop("period_months", None)
-    res["scope"] = scope_payload(scope)
+    if compare_info:
+        res["scope"] = {"date_from": scope["date_from"], "date_to": scope["date_to"],
+                        "date_from_ru": ru_date(scope["date_from"]), "date_to_ru": ru_date(scope["date_to"]),
+                        "objects": [{"v": o, "name": o} for o in scope["objects"]]}
+        res["compare"] = [{"name": f["name"], "date": ru_date(f["kp_date"]) if f["date_found"] else None, "n": f["n"]}
+                          for f in compare_info["files"]]
+        res["compare_skipped"] = compare_info["skipped"]
+    else:
+        res["scope"] = scope_payload(scope)
     res["incoming_object"] = process2.object_title(object) if object else None
     res["seconds"] = round(time.time() - t0, 1)
     res["download"] = f"api/download/{fid}_{out_name}"
@@ -404,6 +475,7 @@ async def estimate(request: Request, fid: str = Form(...), sheet: str = Form("")
               filled=res.get("filled"), low=res.get("low"), old=res.get("old"),
               date_from=scope["date_from"], date_to=scope["date_to"], objects=scope["objects"],
               only_smr=res.get("only_smr"), ref=ref_id, object=res.get("incoming_object"),
+              compare=[f["name"] for f in compare_info["files"]] if compare_info else None,
               seconds=res["seconds"])
     return res
 
